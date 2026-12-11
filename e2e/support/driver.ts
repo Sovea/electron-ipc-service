@@ -1,10 +1,10 @@
 import type { Page } from '@playwright/test';
 import type {
-  BroadcastTargetOptions,
+  BroadcastCallOptions,
   DriverError,
   DriverEvent,
   E2EDriver,
-  TargetOptions,
+  TargetCallOptions,
 } from '../app/src/schema';
 
 type DriverWindow = typeof window & { e2e: E2EDriver };
@@ -46,7 +46,11 @@ export async function sendMain(
   );
 }
 
-export function invokeTo(page: Page, channel: string, options: TargetOptions) {
+export function invokeTo(
+  page: Page,
+  channel: string,
+  options: TargetCallOptions,
+) {
   return page.evaluate(
     ({ channel, options }) =>
       (window as DriverWindow).e2e.invokeTo(channel, options),
@@ -57,7 +61,7 @@ export function invokeTo(page: Page, channel: string, options: TargetOptions) {
 export function invokeToError(
   page: Page,
   channel: string,
-  options: TargetOptions,
+  options: TargetCallOptions,
 ): Promise<DriverError> {
   return page.evaluate(
     ({ channel, options }) =>
@@ -81,7 +85,7 @@ export async function forgeReply(
 export async function sendTo(
   page: Page,
   channel: string,
-  options: Omit<TargetOptions, 'timeout'>,
+  options: Omit<TargetCallOptions, 'timeout'>,
 ) {
   await page.evaluate(
     ({ channel, options }) =>
@@ -93,7 +97,7 @@ export async function sendTo(
 export async function broadcast(
   page: Page,
   channel: string,
-  options: BroadcastTargetOptions,
+  options: BroadcastCallOptions,
 ) {
   await page.evaluate(
     ({ channel, options }) =>

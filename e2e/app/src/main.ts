@@ -1,20 +1,19 @@
 import path from 'node:path';
 import {
-  createForInterRenderers,
-  type InterRendererIpcMainService,
-} from '@sovea/electron-ipc-service';
+  createService,
+  type MainService,
+} from '@sovea/electron-ipc-service/main';
 import electron, {
   type BrowserWindow as ElectronBrowserWindow,
   type IpcMainEvent,
   type IpcMainInvokeEvent,
 } from 'electron';
 import type {
-  BroadcastScope,
+  BroadcastCallOptions,
   DriverError,
-  GetWebContentsId,
+  E2ESchema,
   RendererId,
-  RendererSchema,
-  TargetOptions,
+  TargetCallOptions,
 } from './schema';
 import { rendererIds } from './schema';
 
@@ -22,60 +21,35 @@ const { app, BrowserWindow, ipcMain } = electron;
 
 const CONTROL_CHANNEL = 'e2e-control:request';
 const READY_CHANNEL = 'e2e-control:renderer-ready';
-const channelPrefix = process.env.E2E_CHANNEL_PREFIX;
+const namespace = process.env.E2E_NAMESPACE;
 const workspaceId = process.env.E2E_WORKSPACE_ID || 'default-workspace';
 const windows = new Map<RendererId, ElectronBrowserWindow>();
 const readyRenderers = new Set<RendererId>();
 const mainEvents: Array<{ channel: string; value: string }> = [];
 
-let service:
-  | InterRendererIpcMainService<RendererSchema, GetWebContentsId>
-  | undefined;
+let service: MainService<E2ESchema> | undefined;
 let mainEventDisposer: (() => void) | undefined;
 let removableDisposer: (() => void) | undefined;
 let removableGeneration = 1;
 let cleanedUp = false;
 
-if (!channelPrefix) {
-  throw new Error('Missing E2E channel prefix');
+if (!namespace) {
+  throw new Error('Missing E2E namespace');
 }
 
 if (process.env.E2E_USER_DATA_DIR) {
   app.setPath('userData', process.env.E2E_USER_DATA_DIR);
 }
 
-function getWebContentsId(rendererId: RendererId, queryWorkspaceId: string) {
+function getWindowId(role: RendererId, queryWorkspaceId: string) {
   if (queryWorkspaceId !== workspaceId) {
     return undefined;
   }
-  return windows.get(rendererId)?.webContents.id;
+  return windows.get(role)?.webContents.id;
 }
 
-function getRendererWebContentsIds() {
+function getAllWindowIds() {
   return [...windows.values()].map((window) => window.webContents.id);
-}
-
-function resolveBroadcastTargets(
-  scope: { kind: 'all' } | BroadcastScope,
-): Iterable<number> {
-  const allTargetIds = getRendererWebContentsIds();
-  if (scope.kind === 'all') {
-    return [...allTargetIds, ...allTargetIds];
-  }
-  if (scope.kind === 'workspace') {
-    return scope.workspaceId === workspaceId ? allTargetIds : [];
-  }
-  if (scope.kind === 'renderer') {
-    const targetId = windows.get(scope.rendererId)?.webContents.id;
-    return targetId === undefined ? [] : [targetId];
-  }
-  if (scope.kind === 'with-missing-target') {
-    return scope.workspaceId === workspaceId
-      ? [999_999, -1, ...allTargetIds]
-      : [];
-  }
-  scope satisfies never;
-  return [];
 }
 
 function installRemovableHandler() {
@@ -85,15 +59,27 @@ function installRemovableHandler() {
 }
 
 function installService() {
-  service = createForInterRenderers<
-    RendererSchema,
-    GetWebContentsId,
-    BroadcastScope
-  >({
-    getWebContentsId,
-    ipcChannelPrefix: channelPrefix,
+  service = createService<E2ESchema>({
+    namespace,
     requestTimeout: 300,
-    resolveBroadcastTargets: ({ scope }) => resolveBroadcastTargets(scope),
+    resolveScope: {
+      all: () => {
+        const ids = getAllWindowIds();
+        return [...ids, ...ids];
+      },
+      renderer: (targetRole) => {
+        const targetId = windows.get(targetRole)?.webContents.id;
+        return targetId === undefined ? [] : [targetId];
+      },
+      withMissingTarget: (wsId) =>
+        wsId === workspaceId ? [999_999, -1, ...getAllWindowIds()] : [],
+      workspace: (wsId) => (wsId === workspaceId ? getAllWindowIds() : []),
+    },
+    resolveTarget: {
+      main: (wsId) => getWindowId('main', wsId),
+      other: (wsId) => getWindowId('other', wsId),
+      sub: (wsId) => getWindowId('sub', wsId),
+    },
   });
 
   mainEventDisposer = service.on('mainEvent', (_context, value) => {
@@ -108,7 +94,7 @@ function installService() {
     throw new Error(message);
   });
   service.handle('waitMain', () => new Promise<string>(() => {}));
-  service.handleOnce('onceMain', (_event, value) => `once:${value}`);
+  service.handleOnce('onceMain', (_context, value) => `once:${value}`);
   service.handle('sameChannel', (_context, value) => `request:${value}`);
   service.on('sameChannel', (_context, value) => {
     mainEvents.push({ channel: 'sameChannel', value });
@@ -120,10 +106,10 @@ function installService() {
   installRemovableHandler();
 }
 
-function destroyService() {
+function disposeService() {
   const currentService = service;
-  currentService?.destroy();
-  currentService?.destroy();
+  currentService?.dispose();
+  currentService?.dispose();
   service = undefined;
   mainEventDisposer = undefined;
   removableDisposer = undefined;
@@ -146,7 +132,7 @@ function createWindow(rendererId: RendererId) {
         'index.mjs',
       ),
       additionalArguments: [
-        `--e2e-channel-prefix=${channelPrefix}`,
+        `--e2e-namespace=${namespace}`,
         `--e2e-renderer-id=${rendererId}`,
         `--e2e-workspace-id=${workspaceId}`,
       ],
@@ -170,12 +156,44 @@ function assertRendererId(value: unknown): RendererId {
 
 type MainInvokePayload = {
   channel: string;
-  options: TargetOptions;
+  options: TargetCallOptions;
 };
 
-type MainRuntimeService = {
-  invoke(channel: string, options: TargetOptions): Promise<unknown>;
+type MainSendPayload = {
+  channel: string;
+  options: Omit<TargetCallOptions, 'timeout'>;
 };
+
+type MainBroadcastPayload = {
+  channel: string;
+  options: BroadcastCallOptions;
+};
+
+type DynamicTargetHandle = {
+  invoke(channel: string, ...args: unknown[]): Promise<unknown>;
+  send(channel: string, ...args: unknown[]): void;
+  with(options: { timeout?: number }): DynamicTargetHandle;
+};
+
+type DynamicMainService = {
+  to(...args: unknown[]): DynamicTargetHandle;
+  broadcast(channel: string, ...args: unknown[]): void;
+  scope(...args: unknown[]): {
+    broadcast(channel: string, ...args: unknown[]): void;
+  };
+};
+
+function selectTarget(
+  currentService: DynamicMainService,
+  target: TargetCallOptions['target'],
+): DynamicTargetHandle {
+  if ('webContentsId' in target) {
+    return currentService.to({ webContentsId: target.webContentsId });
+  }
+  return target.key !== undefined
+    ? currentService.to(target.role, target.key)
+    : currentService.to(target.role);
+}
 
 function describeError(error: unknown): DriverError {
   if (!(error instanceof Error)) {
@@ -240,8 +258,8 @@ async function handleControl(
         staleDisposer?.();
       }
       return removableGeneration;
-    case 'destroy-service':
-      destroyService();
+    case 'dispose-service':
+      disposeService();
       return true;
     case 'recreate-service':
       if (!service) {
@@ -252,22 +270,64 @@ async function handleControl(
       return windows.get(assertRendererId(payload))?.webContents.id;
     case 'invoke-renderer': {
       const { channel, options } = payload as MainInvokePayload;
-      return (service as unknown as MainRuntimeService | undefined)?.invoke(
-        channel,
-        options,
-      );
+      const current = service as unknown as DynamicMainService | undefined;
+      if (!current) {
+        throw new Error('Main IPC service is not available');
+      }
+      const handle = selectTarget(current, options.target);
+      const targetHandle =
+        options.timeout !== undefined
+          ? handle.with({ timeout: options.timeout })
+          : handle;
+      return targetHandle.invoke(channel, ...(options.data ?? []));
     }
     case 'invoke-renderer-error': {
       const { channel, options } = payload as MainInvokePayload;
       return captureError(() => {
-        const currentService = service as unknown as
-          | MainRuntimeService
-          | undefined;
-        if (!currentService) {
+        const current = service as unknown as DynamicMainService | undefined;
+        if (!current) {
           throw new Error('Main IPC service is not available');
         }
-        return currentService.invoke(channel, options);
+        const handle = selectTarget(current, options.target);
+        const targetHandle =
+          options.timeout !== undefined
+            ? handle.with({ timeout: options.timeout })
+            : handle;
+        return targetHandle.invoke(channel, ...(options.data ?? []));
       });
+    }
+    case 'send-renderer': {
+      const { channel, options } = payload as MainSendPayload;
+      const current = service as unknown as DynamicMainService | undefined;
+      if (!current) {
+        throw new Error('Main IPC service is not available');
+      }
+      selectTarget(current, options.target).send(
+        channel,
+        ...(options.data ?? []),
+      );
+      return true;
+    }
+    case 'broadcast-from-main': {
+      const { channel, options } = payload as MainBroadcastPayload;
+      const current = service as unknown as DynamicMainService | undefined;
+      if (!current) {
+        throw new Error('Main IPC service is not available');
+      }
+      const data = options.data ?? [];
+      if (!options.scope || options.scope.name === 'all') {
+        current.broadcast(channel, ...data);
+      } else {
+        current
+          .scope(options.scope.name, options.scope.value)
+          .broadcast(channel, ...data);
+      }
+      return true;
+    }
+    case 'reload-window': {
+      const target = windows.get(assertRendererId(payload));
+      target?.webContents.reload();
+      return true;
     }
     case 'close-self':
       BrowserWindow.fromWebContents(event.sender)?.close();
@@ -289,7 +349,7 @@ app.on('before-quit', () => {
     return;
   }
   cleanedUp = true;
-  destroyService();
+  disposeService();
   ipcMain.removeHandler(CONTROL_CHANNEL);
   ipcMain.off(READY_CHANNEL, onRendererReady);
 });

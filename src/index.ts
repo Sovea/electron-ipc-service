@@ -1,30 +1,17 @@
-export type { IpcMainServiceOptions } from './core/main.js';
-export {
-  createForInterRenderers,
-  IpcMainService,
-} from './core/main.js';
-export type {
-  IpcErrorOptions,
-  SerializedIpcError,
-} from './errors.js';
+export type { IpcErrorOptions, SerializedIpcError } from './internal/errors.js';
 export {
   IpcError,
   IpcErrorCode,
   IpcRemoteError,
   IpcTimeoutError,
-} from './errors.js';
+} from './internal/errors.js';
 export type {
-  BroadcastArguments,
-  BroadcastOptions,
-  EmptyIpcEndpoint,
-  EmptyIpcMap,
+  BroadcastScopeValue,
+  CallOptions,
+  DirectTargetHandle,
   EventListener,
-  IpcBroadcastScope,
-  IpcBroadcastScopeDescriptor,
   IpcContextBase,
-  IpcEndpointConstraint,
-  IpcEndpointSchema,
-  IpcFunctionMapConstraint,
+  IpcSchema,
   IpcServiceBaseOptions,
   IpcSource,
   MainEventContext,
@@ -35,11 +22,8 @@ export type {
   RendererIpcSource,
   RendererRequestContext,
   RequestHandler,
-  RequestOptions,
+  RoleTargetHandle,
+  ScopeHandle,
   Unsubscribe,
-} from './types/index.js';
-export type {
-  InterRendererIpcMainService,
-  InterRendererIpcMainServiceOptions,
-  IpcBroadcastTargetContext,
-} from './types/renderer.js';
+  WebContentsTarget,
+} from './internal/types.js';

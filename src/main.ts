@@ -1,0 +1,20 @@
+export { createService } from './internal/main-service.js';
+export type {
+  AuthorizeAction,
+  AuthorizeContext,
+  IpcMainLike,
+  MainCallHandle,
+  MainEventContext,
+  MainRequestContext,
+  MainService,
+  MainServiceOptions,
+  ScopeResolver,
+  ScopeResolverContext,
+  ScopeResolverFn,
+  ScopeResolverMap,
+  TargetResolver,
+  TargetResolverFn,
+  TargetResolverMap,
+  WebContentsLike,
+  WebContentsLookup,
+} from './internal/types.js';

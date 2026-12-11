@@ -9,7 +9,7 @@ import {
   sendTo,
 } from '../support/driver';
 
-test('windowParams, webContentsId and common channels route correctly', async ({
+test('role/key, webContentsId and common channels route correctly', async ({
   electronHarness,
 }) => {
   const main = electronHarness.page('main');
@@ -22,31 +22,31 @@ test('windowParams, webContentsId and common channels route correctly', async ({
   await expect(
     invokeTo(main, 'duplicate', {
       data: [3],
-      windowParams: ['sub', electronHarness.workspaceId],
+      target: { key: electronHarness.workspaceId, role: 'sub' },
     }),
   ).resolves.toBe(6);
   await expect(
     invokeTo(main, 'duplicate', {
       data: [true],
-      windowParams: ['other', electronHarness.workspaceId],
+      target: { key: electronHarness.workspaceId, role: 'other' },
     }),
   ).resolves.toBe(false);
   await expect(
     invokeTo(main, 'common', {
       data: ['value'],
-      windowParams: ['sub', electronHarness.workspaceId],
+      target: { key: electronHarness.workspaceId, role: 'sub' },
     }),
   ).resolves.toBe('sub:value');
   await expect(
     invokeTo(main, 'subOnly', {
       data: [true],
-      webContentsId: state.windowIds.sub,
+      target: { webContentsId: state.windowIds.sub },
     }),
   ).resolves.toBe(false);
   await expect(
     invokeToError(main, 'throwRenderer', {
       data: ['renderer-boom'],
-      windowParams: ['sub', electronHarness.workspaceId],
+      target: { key: electronHarness.workspaceId, role: 'sub' },
     }),
   ).resolves.toMatchObject({
     code: 'IPC_REMOTE_ERROR',
@@ -61,7 +61,7 @@ test('windowParams, webContentsId and common channels route correctly', async ({
   ).toBe(true);
 });
 
-test('main invokes target-specific and common renderer requests', async ({
+test('main invokes and sends to target-specific and common renderer channels', async ({
   electronHarness,
 }) => {
   const main = electronHarness.page('main');
@@ -73,7 +73,7 @@ test('main invokes target-specific and common renderer requests', async ({
       channel: 'subOnly',
       options: {
         data: [true],
-        windowParams: ['sub', electronHarness.workspaceId],
+        target: { key: electronHarness.workspaceId, role: 'sub' },
       },
     }),
   ).resolves.toBe(false);
@@ -82,10 +82,17 @@ test('main invokes target-specific and common renderer requests', async ({
       channel: 'common',
       options: {
         data: ['from-main'],
-        windowParams: ['sub', electronHarness.workspaceId],
+        target: { key: electronHarness.workspaceId, role: 'sub' },
       },
     }),
   ).resolves.toBe('sub:from-main');
+  await control(main, 'send-renderer', {
+    channel: 'receiveMessage',
+    options: {
+      data: ['event-from-main'],
+      target: { key: electronHarness.workspaceId, role: 'sub' },
+    },
+  });
 
   await expect
     .poll(() => getEvents(sub))
@@ -103,6 +110,12 @@ test('main invokes target-specific and common renderer requests', async ({
           kind: 'handle',
           sourceKind: 'main',
         }),
+        expect.objectContaining({
+          channel: 'receiveMessage',
+          data: 'event-from-main',
+          kind: 'receive',
+          sourceKind: 'main',
+        }),
       ]),
     );
 
@@ -111,7 +124,7 @@ test('main invokes target-specific and common renderer requests', async ({
       channel: 'throwRenderer',
       options: {
         data: ['main-renderer-boom'],
-        windowParams: ['sub', electronHarness.workspaceId],
+        target: { key: electronHarness.workspaceId, role: 'sub' },
       },
     }),
   ).resolves.toMatchObject({
@@ -125,7 +138,7 @@ test('main invokes target-specific and common renderer requests', async ({
       channel: 'duplicate',
       options: {
         data: [1],
-        windowParams: ['sub', 'missing-workspace'],
+        target: { key: 'missing-workspace', role: 'sub' },
       },
     }),
   ).resolves.toMatchObject({
@@ -134,7 +147,7 @@ test('main invokes target-specific and common renderer requests', async ({
   });
 });
 
-test('sendTo preserves payload and source metadata', async ({
+test('send preserves payload and source metadata', async ({
   electronHarness,
 }) => {
   const main = electronHarness.page('main');
@@ -147,23 +160,23 @@ test('sendTo preserves payload and source metadata', async ({
 
   await sendTo(main, 'receiveMessage', {
     data: ['message'],
-    windowParams: ['sub', electronHarness.workspaceId],
+    target: { key: electronHarness.workspaceId, role: 'sub' },
   });
   await sendTo(main, 'receiveMessage', {
     data: ['message-by-id'],
-    webContentsId: state.windowIds.sub,
+    target: { webContentsId: state.windowIds.sub },
   });
   await sendTo(main, 'receiveOnceMessage', {
     data: ['first'],
-    windowParams: ['sub', electronHarness.workspaceId],
+    target: { key: electronHarness.workspaceId, role: 'sub' },
   });
   await sendTo(main, 'receiveOnceMessage', {
     data: ['ignored'],
-    windowParams: ['sub', electronHarness.workspaceId],
+    target: { key: electronHarness.workspaceId, role: 'sub' },
   });
   await sendTo(main, 'unsubscribedMessage', {
     data: ['ignored'],
-    windowParams: ['sub', electronHarness.workspaceId],
+    target: { key: electronHarness.workspaceId, role: 'sub' },
   });
 
   await expect
@@ -171,27 +184,31 @@ test('sendTo preserves payload and source metadata', async ({
     .toEqual(
       expect.arrayContaining([
         {
-          kind: 'receive',
           channel: 'receiveMessage',
           data: 'message',
+          kind: 'receive',
           sourceId: state.windowIds.main,
+          sourceKind: 'renderer',
         },
         {
-          kind: 'receive',
           channel: 'receiveMessage',
           data: 'message-by-id',
-          sourceId: state.windowIds.main,
-        },
-        {
-          kind: 'wire',
-          channel: 'receiveMessage',
-          sourceId: state.windowIds.main,
-        },
-        {
           kind: 'receive',
+          sourceId: state.windowIds.main,
+          sourceKind: 'renderer',
+        },
+        {
+          channel: 'receiveMessage',
+          kind: 'wire',
+          sourceId: state.windowIds.main,
+          sourceKind: 'renderer',
+        },
+        {
           channel: 'receiveOnceMessage',
           data: 'first',
+          kind: 'receive',
           sourceId: state.windowIds.main,
+          sourceKind: 'renderer',
         },
       ]),
     );
@@ -200,10 +217,11 @@ test('sendTo preserves payload and source metadata', async ({
     events.filter((event) => event.channel === 'receiveOnceMessage'),
   ).toEqual([
     {
-      kind: 'receive',
       channel: 'receiveOnceMessage',
       data: 'first',
+      kind: 'receive',
       sourceId: state.windowIds.main,
+      sourceKind: 'renderer',
     },
   ]);
   expect(events.some((event) => event.channel === 'unsubscribedMessage')).toBe(
@@ -211,120 +229,56 @@ test('sendTo preserves payload and source metadata', async ({
   );
 });
 
-test('invalid selectors and targets reject invokeTo and safely drop sendTo', async ({
+test('missing targets reject invoke and safely drop send', async ({
   electronHarness,
 }) => {
   const main = electronHarness.page('main');
   const sub = electronHarness.page('sub');
-  const state = await control<{ windowIds: Record<string, number> }>(
-    main,
-    'state',
-  );
   await clearEvents(sub);
 
   await expect(
     invokeToError(main, 'duplicate', {
       data: [1],
-      webContentsId: state.windowIds.sub,
-      windowParams: ['sub', electronHarness.workspaceId],
+      target: { key: 'missing-workspace', role: 'sub' },
     }),
   ).resolves.toMatchObject({
     code: 'IPC_REMOTE_ERROR',
-    remoteCode: 'IPC_INVALID_TARGET',
-  });
-  await expect(
-    invokeToError(main, 'duplicate', {
-      data: [1],
-      webContentsId: state.windowIds.other,
-      windowParams: ['sub', electronHarness.workspaceId],
-    }),
-  ).resolves.toMatchObject({
-    remoteCode: 'IPC_INVALID_TARGET',
-  });
-  await expect(
-    invokeToError(main, 'duplicate', {
-      data: [1],
-    }),
-  ).resolves.toMatchObject({
-    remoteCode: 'IPC_INVALID_TARGET',
-  });
-  await expect(
-    invokeToError(main, 'duplicate', {
-      data: [1],
-      windowParams: ['sub', 'missing-workspace'],
-    }),
-  ).resolves.toMatchObject({
     remoteCode: 'IPC_TARGET_NOT_FOUND',
   });
   await expect(
     invokeToError(main, 'duplicate', {
       data: [1],
-      webContentsId: 999_999,
+      target: { webContentsId: 999_999 },
     }),
   ).resolves.toMatchObject({
+    code: 'IPC_REMOTE_ERROR',
     remoteCode: 'IPC_TARGET_NOT_FOUND',
   });
   await expect(
     invokeToError(main, 'duplicate', {
       data: [1],
-      webContentsId: 0,
+      target: { webContentsId: 0 },
     }),
   ).resolves.toMatchObject({
+    code: 'IPC_REMOTE_ERROR',
     remoteCode: 'IPC_TARGET_NOT_FOUND',
   });
-
-  await sendTo(main, 'receiveMessage', {
-    data: ['dropped-same-target'],
-    webContentsId: state.windowIds.sub,
-    windowParams: ['sub', electronHarness.workspaceId],
-  });
-  await expect
-    .poll(() =>
-      electronHarness.consumeWarning(
-        /^\[electron-ipc-service\] IPC_INVALID_TARGET: exactly one of webContentsId or windowParams is required$/,
-      ),
-    )
-    .toBe(true);
-
-  await sendTo(main, 'receiveMessage', {
-    data: ['dropped-mismatch'],
-    webContentsId: state.windowIds.other,
-    windowParams: ['sub', electronHarness.workspaceId],
-  });
-  await expect
-    .poll(() =>
-      electronHarness.consumeWarning(
-        /^\[electron-ipc-service\] IPC_INVALID_TARGET: exactly one of webContentsId or windowParams is required$/,
-      ),
-    )
-    .toBe(true);
-
-  await sendTo(main, 'receiveMessage', {
-    data: ['dropped-no-target'],
-  });
-  await expect
-    .poll(() =>
-      electronHarness.consumeWarning(
-        /^\[electron-ipc-service\] IPC_INVALID_TARGET: exactly one of webContentsId or windowParams is required$/,
-      ),
-    )
-    .toBe(true);
 
   await sendTo(main, 'receiveMessage', {
     data: ['dropped-unresolved-query'],
-    windowParams: ['sub', 'missing-workspace'],
+    target: { key: 'missing-workspace', role: 'sub' },
   });
   await expect
     .poll(() =>
       electronHarness.consumeWarning(
-        /^\[electron-ipc-service\] IPC_TARGET_NOT_FOUND: windowParams did not resolve to a webContentsId$/,
+        /^\[electron-ipc-service\] IPC_TARGET_NOT_FOUND: Target did not resolve to a webContentsId$/,
       ),
     )
     .toBe(true);
 
   await sendTo(main, 'receiveMessage', {
     data: ['dropped-missing'],
-    webContentsId: 999_999,
+    target: { webContentsId: 999_999 },
   });
   await expect
     .poll(() =>
@@ -345,8 +299,8 @@ test('unserializable renderer responses fail without waiting for timeout', async
 
   await expect(
     invokeToError(main, 'unserializable', {
+      target: { key: electronHarness.workspaceId, role: 'sub' },
       timeout: 1_000,
-      windowParams: ['sub', electronHarness.workspaceId],
     }),
   ).resolves.toMatchObject({
     code: 'IPC_REMOTE_ERROR',
@@ -373,7 +327,7 @@ test('async onError rejections are observed without an unhandled rejection', asy
   await localControl(sub, 'reject-reported-errors', true);
 
   await sendTo(main, 'throwRendererEvent', {
-    windowParams: ['sub', electronHarness.workspaceId],
+    target: { key: electronHarness.workspaceId, role: 'sub' },
   });
   await expect
     .poll(() => localControl(sub, 'reported-errors'))

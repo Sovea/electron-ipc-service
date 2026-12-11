@@ -3,15 +3,29 @@ import { defineConfig } from '@rslib/core';
 export default defineConfig({
   lib: [
     {
-      format: 'esm',
-      syntax: 'es2022',
       bundle: false,
       dts: true,
+      format: 'esm',
       output: {
         distPath: {
-          root: './esm',
+          root: './dist',
         },
       },
+      syntax: 'es2022',
+    },
+    {
+      autoExtension: true,
+      bundle: false,
+      dts: {
+        autoExtension: true,
+      },
+      format: 'cjs',
+      output: {
+        distPath: {
+          root: './dist',
+        },
+      },
+      syntax: 'es2022',
     },
   ],
 });

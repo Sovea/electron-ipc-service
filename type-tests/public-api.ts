@@ -1,67 +1,92 @@
 import {
-  createForInterRenderers as createMainForInterRenderers,
-  type InterRendererIpcMainService,
-  type InterRendererIpcMainServiceOptions,
+  type CallOptions,
   type IpcError,
   IpcErrorCode,
   type IpcErrorCode as IpcErrorCodeType,
-  IpcMainService,
-  type IpcMainServiceOptions,
   type IpcServiceBaseOptions,
   type MainEventContext,
   type MainRequestContext,
-  type RequestOptions,
+  type RendererEventContext,
+  type RendererRequestContext,
   type Unsubscribe,
 } from '@sovea/electron-ipc-service';
 import {
-  create,
-  createForInterRenderers,
-  type InterRendererIpcRendererService,
-  type IpcRendererRequestHandler,
-  type MultiRenderersSchema,
-  type RendererRequestContext,
-} from '@sovea/electron-ipc-service/renderer';
+  createService as createMainService,
+  type MainService,
+  type MainServiceOptions,
+} from '@sovea/electron-ipc-service/main';
+import {
+  createService as createPreloadService,
+  type PreloadService,
+} from '@sovea/electron-ipc-service/preload';
+import { createTestEnv } from '@sovea/electron-ipc-service/testing';
 import type { IpcMainEvent, IpcMainInvokeEvent } from 'electron';
 
-type MainSchema = {
-  requests: {
-    ping: (message: string) => string;
+// 1. Plain type & interface schemas without `extends IpcSchema`
+type SimpleSchema = {
+  main: {
+    requests: {
+      ping: (message: string) => string;
+      getVersion: () => string;
+    };
+    events: {
+      notify: (message: string) => void;
+    };
   };
-  events: {
-    notify: (message: string) => void;
+  renderer: {
+    requests: {
+      hasUnsavedChanges: () => boolean;
+    };
+    events: {
+      updateProgress: (percent: number) => void;
+    };
   };
 };
 
-interface InterfaceRequests {
-  interfacePing: (message: string) => Promise<string>;
-}
-
-interface InterfaceEvents {
-  interfaceNotify: (message: string) => void;
-}
-
-interface InterfaceSchema {
-  requests: InterfaceRequests;
-  events: InterfaceEvents;
-}
-
-interface InvalidSchema {
-  requests: {
-    invalid: string;
+interface InterfaceOnlyMain {
+  main: {
+    requests: {
+      interfacePing: (message: string) => Promise<string>;
+    };
+    events: {
+      interfaceNotify: (message: string) => void;
+    };
   };
-  events: InterfaceEvents;
 }
 
-const mainOptions = {
-  ipcChannelPrefix: 'app:',
-  requestTimeout: 1_000,
-  getWebContentsId: (_windowType: string) => 1,
+interface InvalidMemberSchema {
+  main: {
+    requests: {
+      invalid: string;
+    };
+  };
+}
+
+interface InvalidTopLevelSchema {
+  main: {
+    requests: { ping: () => string };
+  };
+  unknownSection: {
+    foo: () => void;
+  };
+}
+
+interface ReservedAllScopeSchema {
+  renderer: {
+    events: { notify: () => void };
+  };
+  scopes: {
+    all: string;
+  };
+}
+
+const baseOptions: IpcServiceBaseOptions = {
+  namespace: 'app',
   onError(error) {
     error satisfies IpcError;
   },
-} satisfies IpcMainServiceOptions;
-
-const baseOptions: IpcServiceBaseOptions = mainOptions;
+  requestTimeout: 1_000,
+};
 void baseOptions;
 
 const asyncErrorOptions: IpcServiceBaseOptions = {
@@ -71,7 +96,29 @@ const asyncErrorOptions: IpcServiceBaseOptions = {
 };
 void asyncErrorOptions;
 
-const mainService = new IpcMainService<MainSchema>(mainOptions);
+const simpleMainOptions = {
+  mainFrameOnly: true,
+  namespace: 'app',
+  onError(error) {
+    error satisfies IpcError;
+  },
+  requestTimeout: 1_000,
+  resolveScope: {
+    all: (ctx) => {
+      ctx.channel satisfies 'updateProgress';
+      ctx.scope satisfies { readonly name: 'all' };
+      return [];
+    },
+  },
+} satisfies MainServiceOptions<SimpleSchema>;
+
+const mainService = createMainService<SimpleSchema>(simpleMainOptions);
+mainService satisfies MainService<SimpleSchema>;
+
+// Zero-argument main creation when schema has no renderers/scopes
+const minimalMain = createMainService<SimpleSchema>();
+void minimalMain;
+
 const removeNotify: Unsubscribe = mainService.on(
   'notify',
   (context, message) => {
@@ -79,7 +126,7 @@ const removeNotify: Unsubscribe = mainService.on(
     context.channel satisfies 'notify';
     const mainEvent: IpcMainEvent = context.event;
     void mainEvent;
-    void message;
+    message satisfies string;
   },
 );
 removeNotify();
@@ -92,161 +139,134 @@ mainService.handle('ping', (context, message) => {
   return `pong:${message}`;
 });
 
+// Main -> Renderer direct webContentsId keeps exact types for common renderer channels
+const unsaved: Promise<boolean> = mainService
+  .to({ webContentsId: 1 })
+  .invoke('hasUnsavedChanges');
+void unsaved;
+mainService.to({ webContentsId: 1 }).send('updateProgress', 50);
+mainService.broadcast('updateProgress', 100);
+mainService.scope('all').broadcast('updateProgress', 100);
+
+// Chained .with() works before and after .to()
+const callOpts: CallOptions = { timeout: 500 };
+const unsavedWithTimeout: Promise<boolean> = mainService
+  .with(callOpts)
+  .to({ webContentsId: 1 })
+  .invoke('hasUnsavedChanges');
+const unsavedWithTimeout2: Promise<boolean> = mainService
+  .to({ webContentsId: 1 })
+  .with({ timeout: 500 })
+  .invoke('hasUnsavedChanges');
+void unsavedWithTimeout;
+void unsavedWithTimeout2;
+
 // @ts-expect-error events cannot be registered as request handlers
 mainService.handle('notify', () => undefined);
 
 // @ts-expect-error requests cannot be registered as events
 mainService.on('ping', () => undefined);
 
-const interfaceMainService = new IpcMainService<InterfaceSchema>();
-interfaceMainService.handle('interfacePing', (context, message) => {
+// @ts-expect-error wrong arg type on common renderer event
+mainService.to({ webContentsId: 1 }).send('updateProgress', '50%');
+
+// Plain interface schema works cleanly
+const interfaceMain = createMainService<InterfaceOnlyMain>();
+interfaceMain.handle('interfacePing', (context, message) => {
   context.channel satisfies 'interfacePing';
   return Promise.resolve(message);
 });
-interfaceMainService.on('interfaceNotify', (context, message) => {
+interfaceMain.on('interfaceNotify', (context, message) => {
   context.channel satisfies 'interfaceNotify';
-  void message;
+  message satisfies string;
 });
 
 // @ts-expect-error schema members must be functions
-new IpcMainService<InvalidSchema>();
+createMainService<InvalidMemberSchema>();
 
-const rendererService = create<MainSchema>();
-rendererService.send('notify', 'hello');
-const response = rendererService.invoke('ping', {
-  data: ['hello'],
-  timeout: 1_000,
-});
-response satisfies Promise<string>;
+// @ts-expect-error unknown top-level schema keys are rejected
+createMainService<InvalidTopLevelSchema>();
 
-const interfaceRendererService = create<InterfaceSchema>();
-interfaceRendererService.send('interfaceNotify', 'value');
-interfaceRendererService.invoke('interfacePing', {
-  data: ['value'],
+// @ts-expect-error "all" scope is built-in and cannot be redeclared
+createMainService<ReservedAllScopeSchema>({
+  resolveScope: { all: () => [] },
 });
 
-// @ts-expect-error schema members must be functions
-create<InvalidSchema>();
+// Preload single-renderer mode needs no role type arg
+const preloadService = createPreloadService<SimpleSchema>();
+preloadService satisfies PreloadService<SimpleSchema>;
 
-// @ts-expect-error requests cannot be sent
-rendererService.send('ping', 'hello');
+preloadService.send('notify', 'hello');
+const pingResult: Promise<string> = preloadService.invoke('ping', 'hello');
+const verResult: Promise<string> = preloadService.invoke('getVersion');
+const timedPing: Promise<string> = preloadService
+  .with({ timeout: 1_000 })
+  .invoke('ping', 'hello');
+void pingResult;
+void verResult;
+void timedPing;
 
-// @ts-expect-error events cannot be invoked
-rendererService.invoke('notify', { data: ['hello'] });
-
-const pingOptions: RequestOptions<MainSchema['requests'], 'ping'> = {
-  data: ['hello'],
-};
-void pingOptions;
-
-type RendererId = 'main' | 'settings';
-type RendererSchema = MultiRenderersSchema<
-  RendererId,
-  MainSchema,
-  {
-    main: {
-      requests: Record<never, never>;
-      events: {
-        refresh: () => void;
-      };
-    };
-    settings: {
-      requests: {
-        readSettings: () => string;
-      };
-      events: Record<never, never>;
-    };
-  }
->;
-type GetWebContentsId = (rendererId: RendererId) => number | undefined;
-
-const mainInterRendererOptions = {
-  getWebContentsId: (_rendererId: RendererId) => 1,
-  requestTimeout: 500,
-} satisfies InterRendererIpcMainServiceOptions<
-  RendererSchema,
-  GetWebContentsId
->;
-
-const interRendererMainService = createMainForInterRenderers<
-  RendererSchema,
-  GetWebContentsId
->(mainInterRendererOptions);
-const settingsResult = interRendererMainService.invoke('readSettings', {
-  windowParams: ['settings'],
-});
-settingsResult satisfies Promise<string>;
-
-const unknownSettingsResult = interRendererMainService.invoke('readSettings', {
-  webContentsId: 1,
-});
-unknownSettingsResult satisfies Promise<unknown>;
-
-// @ts-expect-error target-specific request payload is inferred from the target
-interRendererMainService.invoke('readSettings', {
-  windowParams: ['settings'],
-  data: ['unexpected'],
-});
-
-// @ts-expect-error unknown renderer request channel
-interRendererMainService.invoke('missing', {
-  webContentsId: 1,
-});
-
-type NamedMainService = InterRendererIpcMainService<
-  RendererSchema,
-  GetWebContentsId
->;
-interRendererMainService satisfies NamedMainService;
-
-const getRendererService = createForInterRenderers<
-  RendererSchema,
-  GetWebContentsId
->();
-const typedRendererService = getRendererService('main');
-typedRendererService.invokeTo('readSettings', {
-  windowParams: ['settings'],
-});
-
-type NamedService = InterRendererIpcRendererService<
-  RendererSchema,
-  'main',
-  GetWebContentsId
->;
-typedRendererService satisfies NamedService;
-
-const settingsService = getRendererService('settings');
-settingsService.handle('readSettings', (context) => {
-  context.channel satisfies 'readSettings';
+preloadService.handle('hasUnsavedChanges', (context) => {
+  context satisfies RendererRequestContext;
+  context.channel satisfies 'hasUnsavedChanges';
   if (context.source.kind === 'renderer') {
     context.source.webContentsId satisfies number;
   } else {
     context.source satisfies { readonly kind: 'main' };
   }
-  return 'settings';
+  return false;
 });
 
-type SettingsHandler = IpcRendererRequestHandler<
-  { readSettings: () => string },
-  'readSettings'
->;
-declare const settingsHandler: SettingsHandler;
-declare const rendererContext: RendererRequestContext;
-void settingsHandler;
-void rendererContext;
+preloadService.on('updateProgress', (context, percent) => {
+  context satisfies RendererEventContext<'updateProgress', SimpleSchema>;
+  percent satisfies number;
+  if (context.source.kind === 'main') {
+    context.source satisfies { readonly kind: 'main' };
+  } else {
+    context.source.webContentsId satisfies number;
+  }
+  if (context.delivery.kind === 'broadcast') {
+    context.delivery.scope satisfies { readonly name: 'all' };
+  }
+});
 
-const code = IpcErrorCode.Timeout;
-code satisfies 'IPC_TIMEOUT';
+// @ts-expect-error schema members must be functions
+createPreloadService<InvalidMemberSchema>();
+
+// @ts-expect-error requests cannot be sent
+preloadService.send('ping', 'hello');
+
+// @ts-expect-error events cannot be invoked
+preloadService.invoke('notify', 'hello');
+
+// @ts-expect-error missing required argument
+preloadService.invoke('ping');
+
+// Testing harness types match production services
+const testEnv = createTestEnv();
+const testMain = testEnv.createMainService<SimpleSchema>();
+const testWin = testEnv.createWindow();
+const testPreload = testWin.createPreloadService<SimpleSchema>();
+const testVer: Promise<string> = testPreload.invoke('getVersion');
+void testMain;
+void testVer;
+
+const code = IpcErrorCode.ServiceDisposed;
+code satisfies 'IPC_SERVICE_DISPOSED';
+const abortedCode = IpcErrorCode.Aborted;
+abortedCode satisfies 'IPC_ABORTED';
+const forbiddenCode = IpcErrorCode.Forbidden;
+forbiddenCode satisfies 'IPC_FORBIDDEN';
 const typedCode: IpcErrorCodeType = code;
 void typedCode;
 
-// @ts-expect-error renderer values are only exported from the renderer entry
-import { create as createFromRoot } from '@sovea/electron-ipc-service';
+// @ts-expect-error createService is not exported from root
+import { createService as createFromRoot } from '@sovea/electron-ipc-service';
 
 void createFromRoot;
 
-// @ts-expect-error implementation modules are not public package entrypoints
-import type { BaseIpcService } from '@sovea/electron-ipc-service/core/base';
+// @ts-expect-error internal modules are not public entrypoints
+import type { BaseIpcService } from '@sovea/electron-ipc-service/internal/base';
 
 declare const internalBase: BaseIpcService;
 void internalBase;

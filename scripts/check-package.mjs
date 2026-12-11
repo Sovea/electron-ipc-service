@@ -41,10 +41,22 @@ const files = new Set(manifests[0].files.map(({ path }) => path));
 const requiredFiles = [
   'LICENSE',
   'README.md',
-  'esm/index.d.ts',
-  'esm/index.js',
-  'esm/renderer.d.ts',
-  'esm/renderer.js',
+  'dist/index.cjs',
+  'dist/index.d.cts',
+  'dist/index.d.ts',
+  'dist/index.js',
+  'dist/main.cjs',
+  'dist/main.d.cts',
+  'dist/main.d.ts',
+  'dist/main.js',
+  'dist/preload.cjs',
+  'dist/preload.d.cts',
+  'dist/preload.d.ts',
+  'dist/preload.js',
+  'dist/testing.cjs',
+  'dist/testing.d.cts',
+  'dist/testing.d.ts',
+  'dist/testing.js',
   'package.json',
 ];
 const missingFiles = requiredFiles.filter((path) => !files.has(path));
@@ -60,7 +72,7 @@ const unexpectedFiles = [...files].filter(
     path !== 'LICENSE' &&
     path !== 'README.md' &&
     path !== 'package.json' &&
-    !path.startsWith('esm/'),
+    !path.startsWith('dist/'),
 );
 
 if (unexpectedFiles.length > 0) {

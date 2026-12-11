@@ -1,7 +1,8 @@
 # Electron IPC Service
 
-Type-safe request-response and event IPC for Electron main and renderer
-processes, with optional routing between renderer endpoints.
+Type-safe request-response, event, routing, and scoped broadcast IPC for
+Electron main and preload processes — with zero runtime dependencies, dual
+ESM + CommonJS output, and an in-memory testing harness.
 
 ## Install
 
@@ -9,402 +10,402 @@ processes, with optional routing between renderer endpoints.
 npm install @sovea/electron-ipc-service
 ```
 
-Electron 28.0.0 or newer is required. The package is published as native ESM.
+Electron 28.0.0 or newer is required. Both ESM (`import`) and CommonJS
+(`require`) are supported out of the box, including sandboxed CJS preload
+scripts.
 
-## Requests and events
+## Entry points
 
-Every endpoint separates request-response channels from one-way events:
+| Subpath | Purpose | Electron runtime import |
+| --- | --- | --- |
+| `@sovea/electron-ipc-service` | Shared types, error classes (`IpcError`, `IpcTimeoutError`, `IpcRemoteError`), and `IpcErrorCode` | None (renderer / shared-safe) |
+| `@sovea/electron-ipc-service/main` | `createService` for Electron Main | `ipcMain`, `webContents` (lazy / injectable) |
+| `@sovea/electron-ipc-service/preload` | `createService` for Electron Preload | `ipcRenderer` (injectable) |
+| `@sovea/electron-ipc-service/testing` | `createTestEnv` in-memory test harness | None |
+
+## Define a schema
+
+Declare your IPC contract as a plain TypeScript `interface` or `type` (no
+helper wrapper required). All top-level sections are optional:
 
 ```typescript
 // ipc-schema.ts
-export type MainIpc = {
-  requests: {
-    ping: (message: string) => string;
+export interface AppIpc {
+  // Handled by Main, called by Preload
+  main: {
+    requests: {
+      ping: (message: string) => string;
+      getUser: (id: string) => { id: string; name: string };
+    };
+    events: {
+      log: (level: 'info' | 'warn', message: string) => void;
+    };
   };
-  events: {
-    notify: (message: string) => void;
+
+  // Common channels shared by all renderers (broadcastable via `events`)
+  renderer: {
+    requests: {
+      health: () => 'ready';
+    };
+    events: {
+      themeChanged: (theme: 'light' | 'dark') => void;
+    };
   };
-};
-```
 
-This distinction is enforced throughout the API:
+  // Role-specific renderer channels
+  // - Omit `key` for singleton windows (e.g. 'settings')
+  // - Specify `key` for multi-instance windows (e.g. 'editor')
+  renderers: {
+    main: {
+      events: {
+        focusSearch: () => void;
+      };
+    };
+    editor: {
+      key: { workspaceId: string };
+      requests: {
+        getSelection: () => string;
+      };
+      events: {
+        reloadBuffer: () => void;
+      };
+    };
+    settings: {
+      requests: {
+        readSettings: () => { theme: string };
+      };
+    };
+  };
 
-- `invoke()` and `handle()` accept request channels.
-- `send()` and `on()` accept event channels.
-- `invokeTo()` and renderer `handle()` accept renderer request channels.
-- `sendTo()` and `receive()` accept renderer event channels.
-
-Request and event channels use separate wire namespaces, so the same name can
-exist in both groups without colliding.
-
-Channel maps may be declared with either type aliases or interfaces. Every map
-member must be a function; non-function members are rejected when the schema is
-used by a service.
-
-## Main and renderer
-
-Register handlers in the main process:
-
-```typescript
-// main.ts
-import { IpcMainService } from '@sovea/electron-ipc-service';
-import type { MainIpc } from './ipc-schema.js';
-
-const ipc = new IpcMainService<MainIpc>();
-
-const removePingHandler = ipc.handle('ping', (context, message) => {
-  // Validate the native Electron event before privileged work.
-  const senderFrame = context.event.senderFrame;
-  return `pong:${message}`;
-});
-
-const removeNotifyListener = ipc.on('notify', (context, message) => {
-  console.log(context.source.webContentsId, message);
-});
-
-function disposeIpc() {
-  removePingHandler();
-  removeNotifyListener();
-  ipc.destroy();
+  // Logical broadcast scopes ('all' is built-in)
+  // - Use `void` for valueless scopes
+  // - Use any structured-clone value type for parameterized scopes
+  scopes: {
+    workspace: string;
+    activeWindow: void;
+  };
 }
 ```
 
-Create the renderer service in a preload script and expose only
-application-specific operations:
+Compile-time guards ensure:
+
+- Every channel entry in `requests` / `events` is a function.
+- Role-specific channels in `renderers[role]` cannot collide with common
+  channels in `renderer`.
+- `scopes` cannot redeclare the built-in `'all'` scope.
+- Request and event channels use separate wire namespaces (`main:req:`,
+  `main:evt:`, `renderer:req:`, `renderer:evt:`), so the same channel name can
+  exist in both `requests` and `events` without colliding.
+
+## Simple usage (Main <-> Preload)
+
+For apps that only need Renderer -> Main calls, declare just `main`:
+
+```typescript
+// ipc-schema.ts
+export interface SimpleIpc {
+  main: {
+    requests: {
+      ping: (message: string) => string;
+    };
+    events: {
+      notify: (message: string) => void;
+    };
+  };
+}
+```
+
+### Main process
+
+```typescript
+// main.ts
+import { createService } from '@sovea/electron-ipc-service/main';
+import type { SimpleIpc } from './ipc-schema.js';
+
+const ipc = createService<SimpleIpc>();
+
+const offPing = ipc.handle('ping', (ctx, message) => {
+  return `pong:${message} (from ${ctx.source.webContentsId})`;
+});
+
+const offNotify = ipc.on('notify', (ctx, message) => {
+  console.log(ctx.source.webContentsId, message);
+});
+
+// Clean up individual listeners or dispose the whole service:
+offPing();
+offNotify();
+ipc.dispose();
+```
+
+### Preload script
 
 ```typescript
 // preload.ts
 import { contextBridge } from 'electron';
-import { create } from '@sovea/electron-ipc-service/renderer';
-import type { MainIpc } from './ipc-schema.js';
+import { createService } from '@sovea/electron-ipc-service/preload';
+import type { SimpleIpc } from './ipc-schema.js';
 
-const ipc = create<MainIpc>();
+const ipc = createService<SimpleIpc>();
 
-export type AppApi = {
-  ping(message: string): Promise<string>;
-  notify(message: string): void;
-};
-
-const appApi: AppApi = {
-  ping: (message) => ipc.invoke('ping', { data: [message] }),
-  notify: (message) => ipc.send('notify', message),
+const appApi = {
+  ping: (message: string) => ipc.invoke('ping', message),
+  pingFast: (message: string) =>
+    ipc.with({ timeout: 1_000 }).invoke('ping', message),
+  notify: (message: string) => ipc.send('notify', message),
 };
 
 contextBridge.exposeInMainWorld('appApi', appApi);
 ```
 
-Do not expose the service or Electron's `ipcRenderer` directly to a page.
+Do not expose the service or Electron's `ipcRenderer` directly to a renderer
+page; expose only narrow, application-specific functions through
+`contextBridge`.
 
-## Multi-renderer routing
+## Multi-renderer routing & scoped broadcast
 
-Define an application-owned renderer resolver:
+### Main process
+
+Provide `resolveTarget` (object map by role, or function) and `resolveScope`
+(object map by scope name, or function):
 
 ```typescript
-type RendererId = 'main' | 'settings';
+// main.ts
+import { createService } from '@sovea/electron-ipc-service/main';
+import type { AppIpc } from './ipc-schema.js';
 
-type GetWebContentsId = (
-  rendererId: RendererId,
-  workspaceId: string,
-) => number | undefined;
+const ipc = createService<AppIpc>({
+  resolveTarget: {
+    main: () => windowManager.getMainId(),
+    settings: () => windowManager.getSettingsId(),
+    editor: ({ workspaceId }) => windowManager.getEditorId(workspaceId),
+  },
+  resolveScope: {
+    all: () => windowManager.getAllIds(),
+    activeWindow: () => windowManager.getFocusedIds(),
+    workspace: (workspaceId) => windowManager.getWorkspaceIds(workspaceId),
+  },
+  // Optional centralized authorization hook:
+  authorize: ({ action, channel, source, target, scope }) => {
+    // Validate caller permissions before handling/routing/broadcasting
+    return true;
+  },
+});
 
-type BroadcastScope =
-  | {
-      kind: 'workspace';
-      workspaceId: string;
-    }
-  | {
-      kind: 'project';
-      projectId: string;
-    };
+// Main -> Renderer request
+const selection = await ipc
+  .to('editor', { workspaceId: 'ws-1' })
+  .invoke('getSelection');
 
-const getWebContentsId: GetWebContentsId = (
-  rendererId,
-  workspaceId,
-) => windowManager.getWebContentsId(rendererId, workspaceId);
+// Main -> Renderer one-way event
+ipc.to('settings').send('themeChanged', 'dark');
+ipc.to('editor', { workspaceId: 'ws-1' }).send('reloadBuffer');
+
+// Main -> Renderer broadcast (reaches ALL resolved targets)
+ipc.broadcast('themeChanged', 'dark');
+ipc.scope('workspace', 'ws-1').broadcast('themeChanged', 'dark');
+ipc.scope('activeWindow').broadcast('themeChanged', 'dark');
 ```
 
-Describe request and event channels for each renderer:
+When `resolveTarget` is configured, Renderer -> Renderer routing is enabled by
+default (`allowRendererRouting: true`). When `resolveScope` is configured,
+Renderer-initiated broadcasts are enabled by default
+(`allowRendererBroadcast: true`). You can set either flag to `false` if only
+Main should send/broadcast to renderers.
+
+### Preload script (with renderer role)
+
+Pass the current window's role as the second type parameter:
 
 ```typescript
-import {
-  type MultiRenderersSchema,
-} from '@sovea/electron-ipc-service/renderer';
+// preload-main.ts
+import { createService } from '@sovea/electron-ipc-service/preload';
+import type { AppIpc } from './ipc-schema.js';
 
-type RendererId = 'main' | 'settings';
+const ipc = createService<AppIpc, 'main'>();
 
-type RendererIpc = MultiRenderersSchema<
-  RendererId,
-  MainIpc,
-  {
-    main: {
-      requests: Record<never, never>;
-      events: {
-        refresh: (reason: string) => void;
-      };
-    };
-    settings: {
-      requests: {
-        readSettings: () => string;
-      };
-      events: Record<never, never>;
-    };
-  },
-  {
-    requests: {
-      health: () => 'ready';
-    };
-    events: {
-      themeChanged: (theme: string) => void;
-    };
+// Preload -> Main
+const pong = await ipc.invoke('ping', 'hello');
+ipc.send('log', 'info', 'mounted');
+
+// Preload -> another Renderer (routed via Main)
+const settings = await ipc.to('settings').invoke('readSettings');
+const selection = await ipc
+  .to('editor', { workspaceId: 'ws-1' })
+  .with({ timeout: 2_000 })
+  .invoke('getSelection');
+
+ipc.to('editor', { workspaceId: 'ws-1' }).send('reloadBuffer');
+
+// Direct webContentsId targeting (common channels stay strictly typed;
+// role-specific channels fall back to unknown)
+const health = await ipc.to({ webContentsId: 42 }).invoke('health');
+
+// Broadcast from Preload (source renderer is excluded automatically)
+ipc.broadcast('themeChanged', 'dark');
+ipc.scope('workspace', 'ws-1').broadcast('themeChanged', 'dark');
+ipc.scope('activeWindow').broadcast('themeChanged', 'dark');
+
+// Handle incoming requests & events for this renderer
+ipc.handle('health', () => 'ready');
+ipc.on('themeChanged', (ctx, theme) => {
+  if (ctx.delivery.kind === 'broadcast') {
+    console.log('broadcast scope:', ctx.delivery.scope, theme);
   }
->;
-
-type GetWebContentsId = (
-  rendererId: RendererId,
-  workspaceId: string,
-) => number | undefined;
+});
 ```
 
-In the main process, create the typed router from the complete schema. Main uses
-`invoke()` because its outbound direction is unambiguously a renderer:
+### Target addressing rules
+
+- `ipc.to('settings')` — singleton role (no `key` in schema).
+- `ipc.to('editor', { workspaceId: 'ws-1' })` — multi-instance role (`key`
+  declared in schema); TypeScript requires the matching key argument.
+- `ipc.to({ webContentsId })` — direct numeric target. Common channels from
+  `renderer` retain exact parameter and return types; role-specific channels
+  fall back to `unknown`.
+- On Preload, singleton self-targeting is disallowed at compile time, while
+  keyed roles (e.g., one `editor` instance messaging another `editor` instance)
+  are allowed.
+
+## Call options: `timeout` and `AbortSignal`
+
+Use `.with({ timeout, signal })` anywhere in the chain (before or after
+`.to(...)`):
 
 ```typescript
-import {
-  createForInterRenderers,
-} from '@sovea/electron-ipc-service';
+const controller = new AbortController();
 
-const ipc = createForInterRenderers<
-  RendererIpc,
-  GetWebContentsId,
-  BroadcastScope
->({
-  getWebContentsId,
-  resolveBroadcastTargets: ({ source, channel, scope }) => {
-    // Validate the renderer-declared logical scope before resolving it.
-    if (scope.kind === 'all') {
-      return windowManager.getAllRendererWebContentsIds();
-    }
-    return windowManager.getRendererWebContentsIds(scope);
-  },
-});
+await ipc.with({ timeout: 2_000, signal: controller.signal }).invoke('ping', 'hi');
 
-const settings = await ipc.invoke('readSettings', {
-  windowParams: ['settings', 'workspace'],
-});
+await ipc
+  .to('editor', { workspaceId: 'ws-1' })
+  .with({ timeout: 1_500, signal: controller.signal })
+  .invoke('getSelection');
+
+// Chained `.with()` calls merge options (inner overrides outer):
+const fastIpc = ipc.with({ timeout: 500 });
+await fastIpc.to('settings').invoke('readSettings');
 ```
 
-In each trusted renderer preload, select the current logical renderer:
+Timeout rules:
 
-```typescript
-import {
-  createForInterRenderers,
-} from '@sovea/electron-ipc-service/renderer';
+- omitted: uses `requestTimeout` (defaults to `5000` ms)
+- `0`: disables the timeout
+- positive finite number: overrides the timeout
+- negative or non-finite number: rejects with `IPC_PROTOCOL_ERROR`
 
-const getIpc = createForInterRenderers<
-  RendererIpc,
-  GetWebContentsId,
-  BroadcastScope
->();
-
-const mainRendererIpc = getIpc('main');
-const settings = await mainRendererIpc.invokeTo('readSettings', {
-  windowParams: ['settings', 'workspace'],
-});
-mainRendererIpc.sendTo('themeChanged', {
-  windowParams: ['settings', 'workspace'],
-  data: ['dark'],
-});
-mainRendererIpc.broadcast('themeChanged', {
-  data: ['dark'],
-  scope: {
-    kind: 'workspace',
-    workspaceId: 'workspace',
-  },
-});
-
-const settingsIpc = getIpc('settings');
-const removeHandler = settingsIpc.handle(
-  'readSettings',
-  (context) => {
-    if (context.source.kind === 'renderer') {
-      console.log(context.source.webContentsId);
-    }
-    return JSON.stringify({ theme: 'system' });
-  },
-);
-```
-
-Main `invoke()` and renderer `invokeTo()` / `sendTo()` require exactly one
-target:
-
-- `windowParams` uses `getWebContentsId` and preserves target-specific types.
-- `webContentsId` routes directly, so payload and result types are intentionally
-  unknown.
-
-Renderer identifiers support both strings and numbers, including mixed unions
-such as `'main' | 1`.
-
-`broadcast()` accepts only `renderer.common.events`. It sends one message from
-the source renderer to Main; Main resolves the logical scope and fans the event
-out to a snapshot of live targets. The source renderer is always excluded,
-duplicate targets are delivered once, and a failed target does not block the
-others. Omitting `scope` means `{ kind: 'all' }`.
-
-Scope descriptors are application-defined, type-safe structured-clone values.
-Renderers declare routing intent, while Main remains responsible for validating
-that intent and mapping it to `webContentsId` values. Common request and event
-channel names cannot be redeclared by a specific renderer.
+Aborting `signal` rejects immediately with `IpcError` (`code: 'IPC_ABORTED'`).
 
 ## Handler context
 
-Handlers and listeners consistently receive `(context, ...arguments)`.
-Contexts remain precise for their process and message kind:
+All handlers and listeners receive `(ctx, ...args)`:
 
-- `MainRequestContext`
-- `MainEventContext`
-- `RendererRequestContext`
-- `RendererEventContext`
+- `MainRequestContext<C>`: `{ kind: 'request', channel, source: { kind: 'renderer', webContentsId }, event }`
+- `MainEventContext<C>`: `{ kind: 'event', channel, source: { kind: 'renderer', webContentsId }, event }`
+- `RendererRequestContext<C>`: `{ kind: 'request', channel, source: { kind: 'main' } | { kind: 'renderer', webContentsId }, event }`
+- `RendererEventContext<S, C>`: `{ kind: 'event', channel, source, delivery, event }`
+  - `delivery`: `{ kind: 'direct' }` or `{ kind: 'broadcast', scope }`
+  - `scope`: `{ name: 'all' }`, `{ name: 'activeWindow' }`, or `{ name: 'workspace', value: string }`
 
-The public context contains only the channel, source and native Electron event.
-Its channel retains the registered string literal. Main handlers and renderer
-event listeners receive a renderer source. Renderer request handlers may be
-invoked by either Main or another renderer, so they receive a discriminated
-source union. Internal request IDs, timeout timers and response envelopes are
-not exposed.
+## Errors & lifecycle
 
-```typescript
-type RendererIpcSource = {
-  kind: 'renderer';
-  webContentsId: number;
-};
-
-type MainIpcSource = {
-  kind: 'main';
-};
-
-type RendererRequestSource =
-  | MainIpcSource
-  | RendererIpcSource;
-
-type RendererEventDelivery<BroadcastScope> =
-  | {
-      kind: 'direct';
-    }
-  | {
-      kind: 'broadcast';
-      scope: { kind: 'all' } | BroadcastScope;
-    };
-```
-
-Renderer event listeners can discriminate `context.delivery.kind` to determine
-whether an event was sent directly or broadcast and inspect the effective
-broadcast scope.
-
-## Errors and timeouts
-
-IPC failures use stable error classes and codes:
+Import error classes and codes from the root entry point (safe in Main, Preload,
+and Renderer):
 
 ```typescript
 import {
   IpcError,
   IpcErrorCode,
-} from '@sovea/electron-ipc-service/renderer';
-
-try {
-  await ipc.invoke('ping', {
-    data: ['hello'],
-    timeout: 1_000,
-  });
-} catch (error) {
-  if (
-    error instanceof IpcError &&
-    error.code === IpcErrorCode.Timeout
-  ) {
-    // Handle a local request timeout.
-  }
-}
+  IpcRemoteError,
+  IpcTimeoutError,
+} from '@sovea/electron-ipc-service';
 ```
 
-Remote handler failures reject with `IpcRemoteError`. Its `remoteCode` contains
-the serialized error code reported by the remote endpoint.
+Stable `IpcErrorCode` values:
 
-An unserializable routed response rejects with
-`IPC_SERIALIZATION_ERROR` instead of leaving the caller waiting for a timeout.
-Registering a second request handler for the same service channel throws
-`IPC_HANDLER_ALREADY_REGISTERED`. Event channels may still have multiple
-listeners.
+- `IPC_ABORTED` — caller aborted via `AbortSignal`
+- `IPC_FORBIDDEN` — rejected by `mainFrameOnly` or `authorize`
+- `IPC_HANDLER_ALREADY_REGISTERED` — duplicate request handler for the same channel
+- `IPC_INVALID_TARGET` — invalid target selector, missing resolver, or invalid target ID
+- `IPC_PROTOCOL_ERROR` — malformed envelope, invalid timeout, or missing handler
+- `IPC_REMOTE_ERROR` — uncaught error thrown by a remote handler (`IpcRemoteError`)
+- `IPC_SERIALIZATION_ERROR` — payload/reply could not be structured-cloned
+- `IPC_SERVICE_DISPOSED` — service was disposed while a request was in flight or before a call
+- `IPC_TARGET_NOT_FOUND` — target did not resolve, was closed/destroyed, crashed, or navigated away
+- `IPC_TIMEOUT` — request exceeded timeout (`IpcTimeoutError`)
 
-Timeout behavior is consistent:
+Lifecycle guarantees:
 
-- omitted: use `requestTimeout`, which defaults to 5 seconds;
-- `0`: disable the timeout;
-- positive number: override the timeout;
-- negative or non-finite number: reject with `IPC_PROTOCOL_ERROR`.
-
-Use the `onError` service option to observe asynchronous event and protocol
-errors. It may return a Promise; rejected callbacks are caught and reported
-without creating an unhandled rejection. One-way events cannot report handler
-completion to their sender.
-
-## Lifecycle
-
-- Registration methods return an idempotent unsubscribe function.
-- A service owns the handlers and listeners it registers. `destroy()` removes
-  application and internal registrations automatically.
-- `destroy()` rejects locally pending requests with
-  `IPC_SERVICE_DESTROYED`.
-- Request channels have one handler per service; event channels may have
-  multiple listeners.
-- A handler that already started before `destroy()` may finish once. New
-  messages are not accepted afterward.
-- A pending routed request rejects immediately when its target `WebContents` is
-  destroyed.
-- Replies are accepted only from the request's expected target.
-
-## Migrating from the previous API
-
-This refactor intentionally changes the public schema and handler contract:
-
-- Wrap each previous function map in `requests` or `events`.
-- Rename `pendingRequestTimeout` to `requestTimeout`.
-- Change Main listeners from `(event, ...args)` to `(context, ...args)` and use
-  `context.event` for the native Electron event.
-- Change renderer request handlers from `(event, data, options)` to
-  `(context, ...args)`.
-- Read the routed sender from `context.source`.
-- Catch `IpcError` subclasses and inspect stable codes instead of matching
-  transport error strings.
-- Treat `destroy()` as ownership cleanup: it now removes registrations created
-  by that service in addition to rejecting pending work.
-
-The previous and current wire protocols are not interoperable. Main and preload
-code must use matching implementations.
+- Registration methods (`handle`, `handleOnce`, `on`, `once`) return an
+  idempotent `Unsubscribe` function.
+- `dispose()` removes all handlers, listeners, and internal channels owned by
+  that service and rejects all locally pending requests with
+  `IPC_SERVICE_DISPOSED`.
+- In-flight routed requests reject immediately with `IPC_TARGET_NOT_FOUND` if
+  the target `WebContents` is destroyed, crashes (`render-process-gone`), or
+  performs a main-frame cross-document navigation (`did-start-navigation`).
+- Replies are accepted only from the expected target `webContentsId`.
+- If a schema has only `main` (no routing / broadcast configured), zero
+  internal system channels are registered on `ipcMain`.
 
 ## Security
 
-This package provides compile-time types and basic protocol integrity, not
-runtime payload validation or application authorization.
+- **`mainFrameOnly`** defaults to `true` on Main: messages from subframes
+  (`iframe` / `<webview>`) are rejected with `IPC_FORBIDDEN`. Set
+  `mainFrameOnly: false` only if you intentionally handle subframe IPC.
+- **`authorize`** provides a centralized hook on Main for every `request`,
+  `event`, `route-request`, `route-event`, and `broadcast`.
+- **`namespace`** (default `'default'`) scopes wire channels to
+  `@sovea/ipc:<namespace>:*` so multiple services can coexist cleanly. Do not
+  treat `namespace` as a security boundary.
+- Always validate untrusted IPC arguments at runtime and expose minimal APIs
+  via `contextBridge`.
 
-- Create renderer services in trusted preload code.
-- Keep `contextIsolation` enabled and `nodeIntegration` disabled.
-- Expose narrow application operations through `contextBridge`.
-- Validate IPC payloads at runtime.
-- Authorize privileged work and validate `context.event.senderFrame`.
-- Do not treat channel names or `ipcChannelPrefix` as a security boundary.
+## Testing without Electron
 
-See Electron's
-[security checklist](https://www.electronjs.org/docs/latest/tutorial/security)
-for complete application guidance.
+Use `@sovea/electron-ipc-service/testing` to run fast, deterministic unit tests
+for your IPC contracts and handlers in plain Node.js — no Electron binary
+needed:
+
+```typescript
+import { createTestEnv } from '@sovea/electron-ipc-service/testing';
+import type { AppIpc } from './ipc-schema.js';
+
+const env = createTestEnv<AppIpc>();
+
+const editor = env.createRenderer('editor', { id: 10 });
+const mainWindow = env.createRenderer('main', { id: 1 });
+
+const main = env.createMain({
+  resolveTarget: {
+    main: () => mainWindow.webContentsId,
+    editor: () => editor.webContentsId,
+  },
+  resolveScope: {
+    all: () => [mainWindow.webContentsId, editor.webContentsId],
+  },
+});
+
+editor.service.handle('getSelection', () => 'selected text');
+
+const result = await mainWindow.service
+  .to('editor', { workspaceId: 'ws-1' })
+  .invoke('getSelection');
+// => 'selected text'
+
+// Simulate window lifecycle events:
+editor.navigate('https://example.com'); // rejects in-flight requests
+editor.destroy();
+
+env.dispose();
+```
 
 ## Compatibility
 
 - Electron: `>=28.0.0`
-- Tested Electron versions: `28.0.0` and `43.1.1`
-- Node.js package consumers: `^18.0.0 || >=20.0.0`
-- Module format: native ESM; CommonJS callers must use dynamic `import()`
-
-Development setup and verification commands are documented in
-[CONTRIBUTING.md](https://github.com/Sovea/electron-ipc-service/blob/main/CONTRIBUTING.md).
+- Node.js: `^18.0.0 || >=20.0.0`
+- Module formats: ESM (`import`) and CommonJS (`require`)
+- Runtime dependencies: `0`
 
 ## License
 

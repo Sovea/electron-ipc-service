@@ -22,12 +22,41 @@ test('global broadcasts reach every other renderer exactly once', async ({
     data: 'global',
     deliveryKind: 'broadcast',
     kind: 'receive',
-    scope: { kind: 'all' },
+    scope: { name: 'all' },
     sourceId: state.windowIds.main,
+    sourceKind: 'renderer',
   };
   await expect.poll(() => getEvents(sub)).toEqual([expectedEvent]);
   await expect.poll(() => getEvents(other)).toEqual([expectedEvent]);
   expect(await getEvents(main)).toEqual([]);
+});
+
+test('main-originated broadcasts reach all renderers with main source metadata', async ({
+  electronHarness,
+}) => {
+  const main = electronHarness.page('main');
+  const sub = electronHarness.page('sub');
+  const other = electronHarness.page('other');
+  await Promise.all([clearEvents(main), clearEvents(sub), clearEvents(other)]);
+
+  await control(main, 'broadcast-from-main', {
+    channel: 'commonMessage',
+    options: {
+      data: ['from-main'],
+    },
+  });
+
+  const expectedEvent = expect.objectContaining({
+    channel: 'commonMessage',
+    data: 'from-main',
+    deliveryKind: 'broadcast',
+    kind: 'receive',
+    scope: { name: 'all' },
+    sourceKind: 'main',
+  });
+  await expect.poll(() => getEvents(main)).toEqual([expectedEvent]);
+  await expect.poll(() => getEvents(sub)).toEqual([expectedEvent]);
+  await expect.poll(() => getEvents(other)).toEqual([expectedEvent]);
 });
 
 test('renderer-selected scopes are resolved by main and visible to recipients', async ({
@@ -43,8 +72,8 @@ test('renderer-selected scopes are resolved by main and visible to recipients', 
   await Promise.all([clearEvents(main), clearEvents(sub), clearEvents(other)]);
 
   const scope = {
-    kind: 'renderer' as const,
-    rendererId: 'sub' as const,
+    name: 'renderer' as const,
+    value: 'sub' as const,
   };
   await broadcast(main, 'commonMessage', {
     data: ['scoped'],
@@ -61,6 +90,7 @@ test('renderer-selected scopes are resolved by main and visible to recipients', 
         kind: 'receive',
         scope,
         sourceId: state.windowIds.main,
+        sourceKind: 'renderer',
       },
     ]);
   expect(await getEvents(main)).toEqual([]);
@@ -78,8 +108,8 @@ test('invalid broadcast targets do not prevent delivery to healthy renderers', a
   await broadcast(main, 'commonMessage', {
     data: ['partial'],
     scope: {
-      kind: 'with-missing-target',
-      workspaceId: electronHarness.workspaceId,
+      name: 'withMissingTarget',
+      value: electronHarness.workspaceId,
     },
   });
 

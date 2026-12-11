@@ -94,17 +94,17 @@ async function assertExternalImports() {
     path.join(consumerDir, 'dist-electron', 'preload', 'index.mjs'),
     'utf8',
   );
-  if (!/from\s+["']@sovea\/electron-ipc-service["']/.test(mainOutput)) {
-    throw new Error('Vite bundled the package root entry into the main output');
+  if (!/from\s+["']@sovea\/electron-ipc-service\/main["']/.test(mainOutput)) {
+    throw new Error('Vite bundled the main package entry into the main output');
   }
   if (!/from\s+["']electron["']/.test(mainOutput)) {
     throw new Error('Vite bundled Electron into the main output');
   }
   if (
-    !/from\s+["']@sovea\/electron-ipc-service\/renderer["']/.test(preloadOutput)
+    !/from\s+["']@sovea\/electron-ipc-service\/preload["']/.test(preloadOutput)
   ) {
     throw new Error(
-      'Vite bundled the renderer package entry into the preload output',
+      'Vite bundled the preload package entry into the preload output',
     );
   }
   if (!/from\s+["']electron["']/.test(preloadOutput)) {
@@ -138,42 +138,64 @@ async function assertInstalledPackage() {
   if (manifest.name !== '@sovea/electron-ipc-service') {
     throw new Error('Temporary consumer installed an unexpected package');
   }
-  if (manifest.dependencies?.['type-fest'] !== '^4.41.0') {
+  if (manifest.dependencies && Object.keys(manifest.dependencies).length > 0) {
     throw new Error(
-      'Packed manifest is missing the type-fest runtime dependency',
+      `Packed manifest must have zero runtime dependencies; found ${Object.keys(manifest.dependencies).join(', ')}`,
     );
   }
   const expectedExports = {
     '.': {
-      types: './esm/index.d.ts',
-      import: './esm/index.js',
+      import: { default: './dist/index.js', types: './dist/index.d.ts' },
+      require: { default: './dist/index.cjs', types: './dist/index.d.cts' },
     },
-    './renderer': {
-      types: './esm/renderer.d.ts',
-      import: './esm/renderer.js',
+    './main': {
+      import: { default: './dist/main.js', types: './dist/main.d.ts' },
+      require: { default: './dist/main.cjs', types: './dist/main.d.cts' },
     },
+    './preload': {
+      import: { default: './dist/preload.js', types: './dist/preload.d.ts' },
+      require: { default: './dist/preload.cjs', types: './dist/preload.d.cts' },
+    },
+    './testing': {
+      import: { default: './dist/testing.js', types: './dist/testing.d.ts' },
+      require: { default: './dist/testing.cjs', types: './dist/testing.d.cts' },
+    },
+    './package.json': './package.json',
   };
   if (
     Object.keys(manifest.exports ?? {}).length !==
       Object.keys(expectedExports).length ||
-    Object.entries(expectedExports).some(
-      ([entry, conditions]) =>
-        manifest.exports?.[entry]?.types !== conditions.types ||
-        manifest.exports?.[entry]?.import !== conditions.import,
-    )
+    Object.entries(expectedExports).some(([entry, expected]) => {
+      const actual = manifest.exports?.[entry];
+      if (typeof expected === 'string') {
+        return actual !== expected;
+      }
+      return (
+        actual?.import?.types !== expected.import.types ||
+        actual?.import?.default !== expected.import.default ||
+        actual?.require?.types !== expected.require.types ||
+        actual?.require?.default !== expected.require.default
+      );
+    })
   ) {
     throw new Error('Packed manifest does not expose the expected public API');
   }
 
   await Promise.all([
-    readFile(path.join(packagePath, 'esm', 'index.js')),
-    readFile(path.join(packagePath, 'esm', 'renderer.js')),
+    readFile(path.join(packagePath, 'dist', 'index.js')),
+    readFile(path.join(packagePath, 'dist', 'index.cjs')),
+    readFile(path.join(packagePath, 'dist', 'main.js')),
+    readFile(path.join(packagePath, 'dist', 'main.cjs')),
+    readFile(path.join(packagePath, 'dist', 'preload.js')),
+    readFile(path.join(packagePath, 'dist', 'preload.cjs')),
+    readFile(path.join(packagePath, 'dist', 'testing.js')),
+    readFile(path.join(packagePath, 'dist', 'testing.cjs')),
   ]);
 }
 
 async function prepareConsumer() {
   tracker.enter('build');
-  await rm(path.join(rootDir, 'esm'), { force: true, recursive: true });
+  await rm(path.join(rootDir, 'dist'), { force: true, recursive: true });
   await mkdir(packageDir, { recursive: true });
   await runPnpm(['run', 'build']);
 

@@ -1,40 +1,44 @@
-import type { MultiRenderersSchema } from '@sovea/electron-ipc-service/renderer';
-
 export const rendererIds = ['main', 'sub', 'other'] as const;
-export const ipcChannelPrefix = 'ipc-service:';
+export const ipcNamespace = 'e2e';
 
 export type RendererId = (typeof rendererIds)[number];
 
-export type MainSchema = {
-  requests: {
-    echoMain: (value: string) => string;
-    asyncMain: (value: number) => Promise<number>;
-    throwMain: (message: string) => never;
-    waitMain: () => Promise<string>;
-    onceMain: (value: string) => string;
-    removableMain: (value: string) => string;
-    sameChannel: (value: string) => string;
+export interface E2ESchema {
+  main: {
+    requests: {
+      echoMain: (value: string) => string;
+      asyncMain: (value: number) => Promise<number>;
+      throwMain: (message: string) => never;
+      waitMain: () => Promise<string>;
+      onceMain: (value: string) => string;
+      removableMain: (value: string) => string;
+      sameChannel: (value: string) => string;
+    };
+    events: {
+      mainEvent: (value: string) => void;
+      mainOnceEvent: (value: string) => void;
+      sameChannel: (value: string) => void;
+      throwMainEvent: () => void;
+    };
   };
-  events: {
-    mainEvent: (value: string) => void;
-    mainOnceEvent: (value: string) => void;
-    sameChannel: (value: string) => void;
-    throwMainEvent: () => void;
+  renderer: {
+    requests: {
+      common: (value: string) => string;
+    };
+    events: {
+      commonMessage: (value: string) => void;
+    };
   };
-};
-
-export type RendererSchema = MultiRenderersSchema<
-  RendererId,
-  MainSchema,
-  {
+  renderers: {
     main: {
+      key: string;
       requests: {
         duplicate: (value: string) => string;
         mainOnly: () => string;
       };
-      events: Record<never, never>;
     };
     sub: {
+      key: string;
       requests: {
         duplicate: (value: number) => number;
         subOnly: (enabled: boolean) => boolean;
@@ -51,41 +55,19 @@ export type RendererSchema = MultiRenderersSchema<
       };
     };
     other: {
+      key: string;
       requests: {
         duplicate: (value: boolean) => boolean;
         otherOnly: (name: string) => string;
       };
-      events: Record<never, never>;
     };
-  },
-  {
-    requests: {
-      common: (value: string) => string;
-    };
-    events: {
-      commonMessage: (value: string) => void;
-    };
-  }
->;
-
-export type GetWebContentsId = (
-  rendererId: RendererId,
-  workspaceId: string,
-) => number | undefined;
-
-export type BroadcastScope =
-  | {
-      kind: 'workspace';
-      workspaceId: string;
-    }
-  | {
-      kind: 'renderer';
-      rendererId: RendererId;
-    }
-  | {
-      kind: 'with-missing-target';
-      workspaceId: string;
-    };
+  };
+  scopes: {
+    workspace: string;
+    renderer: RendererId;
+    withMissingTarget: string;
+  };
+}
 
 export type DriverEvent = {
   kind: 'handle' | 'receive' | 'wire';
@@ -104,17 +86,25 @@ export type DriverError = {
   remoteCode?: string;
 };
 
-// Keep the driver permissive so E2E can exercise invalid wire-level input.
-export type TargetOptions = {
+export type TargetSpec =
+  | { role: RendererId; key?: string }
+  | { webContentsId: number };
+
+export type TargetCallOptions = {
   data?: unknown[];
   timeout?: number;
-  webContentsId?: number;
-  windowParams?: [RendererId, string];
+  target: TargetSpec;
 };
 
-export type BroadcastTargetOptions = {
+export type ScopeSpec =
+  | { name: 'all' }
+  | { name: 'workspace'; value: string }
+  | { name: 'renderer'; value: RendererId }
+  | { name: 'withMissingTarget'; value: string };
+
+export type BroadcastCallOptions = {
   data?: unknown[];
-  scope?: { kind: 'all' } | BroadcastScope;
+  scope?: ScopeSpec;
 };
 
 export interface E2EDriver {
@@ -131,11 +121,14 @@ export interface E2EDriver {
     timeout?: number,
   ): Promise<DriverError>;
   sendMain(channel: string, data?: unknown[]): void;
-  invokeTo(channel: string, options: TargetOptions): Promise<unknown>;
-  invokeToError(channel: string, options: TargetOptions): Promise<DriverError>;
+  invokeTo(channel: string, options: TargetCallOptions): Promise<unknown>;
+  invokeToError(
+    channel: string,
+    options: TargetCallOptions,
+  ): Promise<DriverError>;
   forgeReply(requestId: string, value: unknown): void;
-  sendTo(channel: string, options: Omit<TargetOptions, 'timeout'>): void;
-  broadcast(channel: string, options: BroadcastTargetOptions): void;
+  sendTo(channel: string, options: Omit<TargetCallOptions, 'timeout'>): void;
+  broadcast(channel: string, options: BroadcastCallOptions): void;
   getEvents(): DriverEvent[];
   clearEvents(): void;
   control<T>(command: string, payload?: unknown): Promise<T>;

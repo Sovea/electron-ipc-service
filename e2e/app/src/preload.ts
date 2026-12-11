@@ -1,26 +1,15 @@
-import {
-  create,
-  createForInterRenderers,
-  IpcRendererService,
-  type RendererEventDelivery,
-} from '@sovea/electron-ipc-service/renderer';
+import type { RendererEventDelivery } from '@sovea/electron-ipc-service';
+import { createService } from '@sovea/electron-ipc-service/preload';
 import electron from 'electron';
 import type {
-  BroadcastScope,
-  BroadcastTargetOptions,
   DriverError,
   DriverEvent,
   E2EDriver,
-  GetWebContentsId,
-  MainSchema,
+  E2ESchema,
   RendererId,
-  RendererSchema,
-  TargetOptions,
+  TargetCallOptions,
 } from './schema';
-import {
-  ipcChannelPrefix as expectedChannelPrefix,
-  rendererIds,
-} from './schema';
+import { ipcNamespace as expectedNamespace, rendererIds } from './schema';
 
 const { contextBridge, ipcRenderer } = electron;
 
@@ -42,36 +31,29 @@ function assertRendererId(value: string | undefined): RendererId {
 }
 
 const rendererId = assertRendererId(readArgument('e2e-renderer-id'));
-const channelPrefix = readArgument('e2e-channel-prefix');
+const namespace = readArgument('e2e-namespace');
 const workspaceId = readArgument('e2e-workspace-id');
-if (channelPrefix !== expectedChannelPrefix) {
-  throw new Error(`Unexpected e2e channel prefix: ${String(channelPrefix)}`);
+if (namespace !== expectedNamespace) {
+  throw new Error(`Unexpected e2e namespace: ${String(namespace)}`);
 }
 if (!workspaceId) {
   throw new Error('Missing e2e workspace id');
 }
 
+const wirePrefix = `@sovea/ipc:${namespace}:`;
 const events: DriverEvent[] = [];
 const reportedErrors: DriverError[] = [];
 let rejectReportedErrors = false;
-const mainService = create<MainSchema>();
-const useService = createForInterRenderers<
-  RendererSchema,
-  GetWebContentsId,
-  BroadcastScope
->({
-  async onError(error) {
+
+const commonServiceOptions = {
+  namespace,
+  async onError(error: unknown) {
     reportedErrors.push(describeError(error));
     await Promise.resolve();
     if (rejectReportedErrors) {
       throw new Error('e2e-on-error-rejection');
     }
   },
-});
-const services = {
-  main: useService('main'),
-  sub: useService('sub'),
-  other: useService('other'),
 };
 
 function recordHandle(
@@ -90,7 +72,7 @@ function recordHandle(
   });
 }
 
-function describeDelivery(delivery: RendererEventDelivery<BroadcastScope>) {
+function describeDelivery(delivery: RendererEventDelivery<E2ESchema>) {
   return delivery.kind === 'broadcast'
     ? {
         deliveryKind: delivery.kind,
@@ -99,8 +81,11 @@ function describeDelivery(delivery: RendererEventDelivery<BroadcastScope>) {
     : {};
 }
 
+let activeService: unknown;
+
 if (rendererId === 'main') {
-  const service = services.main;
+  const service = createService<E2ESchema, 'main'>(commonServiceOptions);
+  activeService = service;
   service.handle('duplicate', (context, value) => {
     recordHandle('duplicate', value, context.source);
     return `main:${value}`;
@@ -113,7 +98,7 @@ if (rendererId === 'main') {
     recordHandle('common', value, context.source);
     return `main:${value}`;
   });
-  service.receive('commonMessage', (context, value) => {
+  service.on('commonMessage', (context, value) => {
     events.push({
       kind: 'receive',
       channel: 'commonMessage',
@@ -123,12 +108,14 @@ if (rendererId === 'main') {
         context.source.kind === 'renderer'
           ? context.source.webContentsId
           : undefined,
+      sourceKind: context.source.kind,
     });
   });
 }
 
 if (rendererId === 'sub') {
-  const service = services.sub;
+  const service = createService<E2ESchema, 'sub'>(commonServiceOptions);
+  activeService = service;
   service.handle('duplicate', (context, value) => {
     recordHandle('duplicate', value, context.source);
     return value * 2;
@@ -154,7 +141,7 @@ if (rendererId === 'sub') {
     await new Promise((resolve) => setTimeout(resolve, delay));
     return { index };
   });
-  service.receive('receiveMessage', (context, value) => {
+  service.on('receiveMessage', (context, value) => {
     events.push({
       kind: 'receive',
       channel: 'receiveMessage',
@@ -163,9 +150,10 @@ if (rendererId === 'sub') {
         context.source.kind === 'renderer'
           ? context.source.webContentsId
           : undefined,
+      sourceKind: context.source.kind,
     });
   });
-  service.receiveOnce('receiveOnceMessage', (context, value) => {
+  service.once('receiveOnceMessage', (context, value) => {
     events.push({
       kind: 'receive',
       channel: 'receiveOnceMessage',
@@ -174,13 +162,14 @@ if (rendererId === 'sub') {
         context.source.kind === 'renderer'
           ? context.source.webContentsId
           : undefined,
+      sourceKind: context.source.kind,
     });
   });
-  service.receive('throwRendererEvent', async () => {
+  service.on('throwRendererEvent', async () => {
     await Promise.resolve();
     throw new Error('renderer-event-boom');
   });
-  const unsubscribeMessage = service.receive(
+  const unsubscribeMessage = service.on(
     'unsubscribedMessage',
     (_context, value) => {
       events.push({
@@ -195,7 +184,7 @@ if (rendererId === 'sub') {
     recordHandle('common', value, context.source);
     return `sub:${value}`;
   });
-  service.receive('commonMessage', (context, value) => {
+  service.on('commonMessage', (context, value) => {
     events.push({
       kind: 'receive',
       channel: 'commonMessage',
@@ -205,28 +194,30 @@ if (rendererId === 'sub') {
         context.source.kind === 'renderer'
           ? context.source.webContentsId
           : undefined,
+      sourceKind: context.source.kind,
     });
   });
 
-  // Observe the wire metadata separately without exposing raw ipcRenderer.
+  // Observe wire metadata separately without exposing raw ipcRenderer.
   ipcRenderer.prependListener(
-    `${channelPrefix}external:event:receiveMessage`,
+    `${wirePrefix}renderer:evt:receiveMessage`,
     (
       _event,
       _data,
       metadata:
-        | { source?: { kind?: string; webContentsId?: number } }
+        | { source?: { kind?: 'main' | 'renderer'; webContentsId?: number } }
         | undefined,
     ) => {
       events.push({
         kind: 'wire',
         channel: 'receiveMessage',
         sourceId: metadata?.source?.webContentsId,
+        sourceKind: metadata?.source?.kind,
       });
     },
   );
   ipcRenderer.prependListener(
-    `${channelPrefix}external:request:waitRenderer`,
+    `${wirePrefix}renderer:req:waitRenderer`,
     (_event, _data, metadata: { requestId?: string } | undefined) => {
       events.push({
         kind: 'wire',
@@ -238,7 +229,8 @@ if (rendererId === 'sub') {
 }
 
 if (rendererId === 'other') {
-  const service = services.other;
+  const service = createService<E2ESchema, 'other'>(commonServiceOptions);
+  activeService = service;
   service.handle('duplicate', (context, value) => {
     recordHandle('duplicate', value, context.source);
     return !value;
@@ -251,7 +243,7 @@ if (rendererId === 'other') {
     recordHandle('common', value, context.source);
     return `other:${value}`;
   });
-  service.receive('commonMessage', (context, value) => {
+  service.on('commonMessage', (context, value) => {
     events.push({
       kind: 'receive',
       channel: 'commonMessage',
@@ -261,28 +253,50 @@ if (rendererId === 'other') {
         context.source.kind === 'renderer'
           ? context.source.webContentsId
           : undefined,
+      sourceKind: context.source.kind,
     });
   });
 }
 
-type MainRuntimeService = {
-  invoke(
-    channel: string,
-    options: { data?: unknown[]; timeout?: number },
-  ): Promise<unknown>;
-  send(channel: string, ...data: unknown[]): void;
+type DynamicTargetHandle = {
+  invoke(channel: string, ...args: unknown[]): Promise<unknown>;
+  send(channel: string, ...args: unknown[]): void;
+  with(options: {
+    timeout?: number;
+    signal?: AbortSignal;
+  }): DynamicTargetHandle;
 };
 
-type InterRendererRuntimeService = {
-  broadcast(channel: string, options: BroadcastTargetOptions): void;
-  destroy(): void;
+type DynamicPreloadService = {
+  invoke(channel: string, ...args: unknown[]): Promise<unknown>;
+  send(channel: string, ...args: unknown[]): void;
+  to(...args: unknown[]): DynamicTargetHandle;
+  with(options: { timeout?: number; signal?: AbortSignal }): {
+    invoke(channel: string, ...args: unknown[]): Promise<unknown>;
+    to(...args: unknown[]): DynamicTargetHandle;
+  };
+  broadcast(channel: string, ...args: unknown[]): void;
+  scope(...args: unknown[]): {
+    broadcast(channel: string, ...args: unknown[]): void;
+  };
   handle(
     channel: string,
     listener: (...args: unknown[]) => unknown,
   ): () => void;
-  invokeTo(channel: string, options: TargetOptions): Promise<unknown>;
-  sendTo(channel: string, options: Omit<TargetOptions, 'timeout'>): void;
+  dispose(): void;
 };
+
+function selectTarget(
+  service: DynamicPreloadService,
+  target: TargetCallOptions['target'],
+): DynamicTargetHandle {
+  if ('webContentsId' in target) {
+    return service.to({ webContentsId: target.webContentsId });
+  }
+  return target.key !== undefined
+    ? service.to(target.role, target.key)
+    : service.to(target.role);
+}
 
 function describeError(error: unknown): DriverError {
   if (!(error instanceof Error)) {
@@ -312,48 +326,68 @@ async function captureError(operation: () => Promise<unknown>) {
   throw new Error('Expected IPC operation to fail');
 }
 
-// The driver intentionally accepts arbitrary wire input for negative E2E cases.
-const mainRuntimeService = mainService as unknown as MainRuntimeService;
-const interRendererRuntimeService = services[
-  rendererId
-] as unknown as InterRendererRuntimeService;
+const runtimeService = activeService as DynamicPreloadService;
 const driver: E2EDriver = {
   ready: true,
   rendererId,
   invokeMain(channel, data = [], timeout) {
-    return mainRuntimeService.invoke(channel, { data, timeout });
+    return timeout !== undefined
+      ? runtimeService.with({ timeout }).invoke(channel, ...data)
+      : runtimeService.invoke(channel, ...data);
   },
   invokeMainError(channel, data = [], timeout) {
     return captureError(() =>
-      mainRuntimeService.invoke(channel, { data, timeout }),
+      timeout !== undefined
+        ? runtimeService.with({ timeout }).invoke(channel, ...data)
+        : runtimeService.invoke(channel, ...data),
     );
   },
   sendMain(channel, data = []) {
-    mainRuntimeService.send(channel, ...data);
+    runtimeService.send(channel, ...data);
   },
   invokeTo(channel, options) {
-    return interRendererRuntimeService.invokeTo(channel, options);
+    const handle = selectTarget(runtimeService, options.target);
+    const targetHandle =
+      options.timeout !== undefined
+        ? handle.with({ timeout: options.timeout })
+        : handle;
+    return targetHandle.invoke(channel, ...(options.data ?? []));
   },
   invokeToError(channel, options) {
-    return captureError(() =>
-      interRendererRuntimeService.invokeTo(channel, options),
-    );
+    return captureError(() => {
+      const handle = selectTarget(runtimeService, options.target);
+      const targetHandle =
+        options.timeout !== undefined
+          ? handle.with({ timeout: options.timeout })
+          : handle;
+      return targetHandle.invoke(channel, ...(options.data ?? []));
+    });
   },
   forgeReply(requestId, value) {
-    ipcRenderer.send(`${channelPrefix}internal:reply-to`, {
+    ipcRenderer.send(`${wirePrefix}sys:reply-to`, {
       requestId,
       response: {
         ok: true,
         value,
       },
-      version: 1,
+      version: 2,
     });
   },
   sendTo(channel, options) {
-    interRendererRuntimeService.sendTo(channel, options);
+    selectTarget(runtimeService, options.target).send(
+      channel,
+      ...(options.data ?? []),
+    );
   },
   broadcast(channel, options) {
-    interRendererRuntimeService.broadcast(channel, options);
+    const data = options.data ?? [];
+    if (!options.scope || options.scope.name === 'all') {
+      runtimeService.broadcast(channel, ...data);
+    } else {
+      runtimeService
+        .scope(options.scope.name, options.scope.value)
+        .broadcast(channel, ...data);
+    }
   },
   getEvents() {
     return [...events];
@@ -374,37 +408,43 @@ const driver: E2EDriver = {
       case 'reject-reported-errors':
         rejectReportedErrors = payload === true;
         return rejectReportedErrors as T;
-      case 'register-duplicate-handler':
-        {
-          const competingService =
-            new IpcRendererService() as unknown as InterRendererRuntimeService;
-          try {
-            const dispose = competingService.handle(
-              'duplicate',
-              () => undefined,
-            );
-            dispose();
-            competingService.destroy();
-          } catch (error) {
-            competingService.destroy();
-            return describeError(error) as T;
-          }
+      case 'register-duplicate-handler': {
+        const competingService = createService<E2ESchema, 'sub'>({ namespace });
+        try {
+          const dispose = competingService.handle('duplicate', () => 0);
+          dispose();
+          competingService.dispose();
+        } catch (error) {
+          competingService.dispose();
+          return describeError(error) as T;
         }
         throw new Error('Expected duplicate renderer handler registration');
-      case 'destroy-with-pending': {
-        const eventChannel = `${channelPrefix}external:event:commonMessage`;
-        const requestChannel = `${channelPrefix}external:request:duplicate`;
+      }
+      case 'abort-in-flight': {
+        const controller = new AbortController();
+        const pending = captureError(() =>
+          runtimeService
+            .to('sub', workspaceId)
+            .with({ signal: controller.signal, timeout: 5_000 })
+            .invoke('waitRenderer'),
+        );
+        setTimeout(() => controller.abort('user-aborted'), 30);
+        return (await pending) as T;
+      }
+      case 'dispose-with-pending': {
+        const eventChannel = `${wirePrefix}renderer:evt:commonMessage`;
+        const requestChannel = `${wirePrefix}renderer:req:duplicate`;
         const eventListenerCountBefore =
           ipcRenderer.listenerCount(eventChannel);
         const listenerCountBefore = ipcRenderer.listenerCount(requestChannel);
         const pending = captureError(() =>
-          interRendererRuntimeService.invokeTo('waitRenderer', {
-            timeout: 1_000,
-            windowParams: ['sub', workspaceId],
-          }),
+          runtimeService
+            .to('sub', workspaceId)
+            .with({ timeout: 1_000 })
+            .invoke('waitRenderer'),
         );
         await Promise.resolve();
-        interRendererRuntimeService.destroy();
+        runtimeService.dispose();
         const error = await pending;
         return {
           error,

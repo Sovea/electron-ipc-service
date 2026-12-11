@@ -9,15 +9,15 @@ import {
   localControl,
 } from '../support/driver';
 
-test('destroy rejects pending work and permits recreation', async ({
+test('dispose rejects pending work and permits recreation', async ({
   electronHarness,
 }) => {
   const main = electronHarness.page('main');
   const sub = electronHarness.page('sub');
   const other = electronHarness.page('other');
   const pending = invokeToError(main, 'waitRenderer', {
+    target: { key: electronHarness.workspaceId, role: 'sub' },
     timeout: 1_000,
-    windowParams: ['sub', electronHarness.workspaceId],
   });
 
   await expect
@@ -27,10 +27,10 @@ test('destroy rejects pending work and permits recreation', async ({
       ),
     )
     .toBe(true);
-  await control(other, 'destroy-service');
+  await control(other, 'dispose-service');
   await expect(pending).resolves.toMatchObject({
     code: 'IPC_REMOTE_ERROR',
-    remoteCode: 'IPC_SERVICE_DESTROYED',
+    remoteCode: 'IPC_SERVICE_DISPOSED',
   });
 
   await control(other, 'recreate-service');
@@ -40,7 +40,7 @@ test('destroy rejects pending work and permits recreation', async ({
   await expect(
     invokeTo(main, 'duplicate', {
       data: [5],
-      windowParams: ['sub', electronHarness.workspaceId],
+      target: { key: electronHarness.workspaceId, role: 'sub' },
     }),
   ).resolves.toBe(10);
 });
@@ -53,8 +53,8 @@ test('closing a target rejects immediately', async ({ electronHarness }) => {
     'state',
   );
   const pending = invokeToError(main, 'waitRenderer', {
+    target: { key: electronHarness.workspaceId, role: 'sub' },
     timeout: 1_000,
-    windowParams: ['sub', electronHarness.workspaceId],
   });
 
   await expect
@@ -76,6 +76,40 @@ test('closing a target rejects immediately', async ({ electronHarness }) => {
   });
 });
 
+test('reloading a target window rejects pending requests immediately', async ({
+  electronHarness,
+}) => {
+  const main = electronHarness.page('main');
+  const sub = electronHarness.page('sub');
+  const pending = invokeToError(main, 'waitRenderer', {
+    target: { key: electronHarness.workspaceId, role: 'sub' },
+    timeout: 5_000,
+  });
+
+  await expect
+    .poll(async () =>
+      (await getEvents(sub)).some(
+        (event) => event.kind === 'handle' && event.channel === 'waitRenderer',
+      ),
+    )
+    .toBe(true);
+  await control(main, 'reload-window', 'sub');
+  await expect(pending).resolves.toMatchObject({
+    code: 'IPC_REMOTE_ERROR',
+    remoteCode: 'IPC_TARGET_NOT_FOUND',
+  });
+});
+
+test('AbortSignal aborts an in-flight routed request with IPC_ABORTED', async ({
+  electronHarness,
+}) => {
+  const main = electronHarness.page('main');
+  const error = await localControl<{ code?: string }>(main, 'abort-in-flight');
+  expect(error).toMatchObject({
+    code: 'IPC_ABORTED',
+  });
+});
+
 test('a reply from a different renderer cannot settle a request', async ({
   electronHarness,
 }) => {
@@ -85,8 +119,8 @@ test('a reply from a different renderer cannot settle a request', async ({
   await control(sub, 'flush');
 
   const pending = invokeToError(main, 'waitRenderer', {
+    target: { key: electronHarness.workspaceId, role: 'sub' },
     timeout: 300,
-    windowParams: ['sub', electronHarness.workspaceId],
   });
 
   await expect
@@ -120,7 +154,7 @@ test('renderer request handlers are unique', async ({ electronHarness }) => {
   });
 });
 
-test('renderer destroy removes handlers and rejects local pending work', async ({
+test('renderer dispose removes handlers and rejects local pending work', async ({
   electronHarness,
 }) => {
   const main = electronHarness.page('main');
@@ -130,13 +164,13 @@ test('renderer destroy removes handlers and rejects local pending work', async (
     eventListenerCountBefore: number;
     listenerCountAfter: number;
     listenerCountBefore: number;
-  }>(main, 'destroy-with-pending');
+  }>(main, 'dispose-with-pending');
 
   expect(result.eventListenerCountBefore).toBeGreaterThan(0);
   expect(result.eventListenerCountAfter).toBe(0);
   expect(result.listenerCountBefore).toBeGreaterThan(0);
   expect(result.listenerCountAfter).toBe(0);
   expect(result.error).toMatchObject({
-    code: 'IPC_SERVICE_DESTROYED',
+    code: 'IPC_SERVICE_DISPOSED',
   });
 });

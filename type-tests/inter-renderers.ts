@@ -1,9 +1,5 @@
-import { createForInterRenderers as createMainForInterRenderers } from '@sovea/electron-ipc-service';
-import {
-  createForInterRenderers,
-  type IpcRendererService,
-  type MultiRenderersSchema,
-} from '@sovea/electron-ipc-service/renderer';
+import { createService as createMainService } from '@sovea/electron-ipc-service/main';
+import { createService as createPreloadService } from '@sovea/electron-ipc-service/preload';
 
 type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B
   ? 1
@@ -13,48 +9,16 @@ type Equal<A, B> = (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B
 
 type Expect<T extends true> = T;
 
-type RendererId = 'main' | 'sub' | 'other';
-
-type Schema = MultiRenderersSchema<
-  RendererId,
-  {
+interface AppSchema {
+  main: {
     requests: {
       mainRequest: (value: string) => number;
     };
     events: {
       mainEvent: (value: string) => void;
     };
-  },
-  {
-    main: {
-      requests: {
-        getInfo: (value: string) => 'main-result';
-        mainOnly: () => void;
-      };
-      events: {
-        mainNotice: (value: string) => void;
-      };
-    };
-    sub: {
-      requests: {
-        getInfo: (value: number) => 'sub-result';
-        subOnly: (enabled: boolean) => number;
-      };
-      events: {
-        subNotice: (value: number) => void;
-      };
-    };
-    other: {
-      requests: {
-        getInfo: (value: boolean) => Promise<'other-result'>;
-        otherOnly: (name: string) => boolean;
-      };
-      events: {
-        otherNotice: (value: boolean) => void;
-      };
-    };
-  },
-  {
+  };
+  renderer: {
     requests: {
       ping: () => 'pong';
     };
@@ -62,345 +26,271 @@ type Schema = MultiRenderersSchema<
       commonNotice: (value: string) => void;
       refreshAll: () => void;
     };
-  }
->;
-
-type GetWebContentsId = (
-  rendererId: RendererId,
-  workspaceId: string,
-) => number | undefined;
-
-type BroadcastScope =
-  | {
-      kind: 'workspace';
-      workspaceId: string;
-    }
-  | {
-      kind: 'project';
-      projectId: number;
+  };
+  renderers: {
+    // Singleton role (no key)
+    settings: {
+      requests: {
+        getInfo: (value: string) => 'settings-result';
+        settingsOnly: () => boolean;
+      };
+      events: {
+        settingsNotice: (value: string) => void;
+      };
     };
+    // Keyed multi-instance role (string key)
+    editor: {
+      key: string;
+      requests: {
+        getInfo: (value: number) => 'editor-result';
+        editorOnly: (enabled: boolean) => number;
+      };
+      events: {
+        editorNotice: (value: number) => void;
+      };
+    };
+    // Keyed multi-instance role (object key)
+    preview: {
+      key: { projectId: string; tabId: number };
+      requests: {
+        getInfo: (value: boolean) => Promise<'preview-result'>;
+      };
+      events: {
+        previewReload: () => void;
+      };
+    };
+  };
+  scopes: {
+    project: string;
+    role: 'settings' | 'editor' | 'preview';
+    // biome-ignore lint/suspicious/noConfusingVoidType: intentionally verifying void valueless scope support
+    focused: void;
+  };
+}
 
-const useIpcRendererService = createForInterRenderers<
-  Schema,
-  GetWebContentsId,
-  BroadcastScope
->();
-const scopedMain = createMainForInterRenderers<
-  Schema,
-  GetWebContentsId,
-  BroadcastScope
->({
-  getWebContentsId: (_rendererId, _workspaceId) => 1,
-  resolveBroadcastTargets(context) {
-    context.channel satisfies 'commonNotice' | 'refreshAll';
-    context.source.webContentsId satisfies number;
-    if (context.scope.kind === 'project') {
-      context.scope.projectId satisfies number;
+// Main service with object-map resolvers
+const main = createMainService<AppSchema>({
+  resolveScope: {
+    all: (ctx) => {
+      ctx.channel satisfies 'commonNotice' | 'refreshAll';
+      ctx.scope satisfies { readonly name: 'all' };
+      return [];
+    },
+    focused: (ctx) => {
+      ctx.scope satisfies { readonly name: 'focused' };
+      return [];
+    },
+    project: (projectId, ctx) => {
+      projectId satisfies string;
+      ctx.scope satisfies { readonly name: 'project'; readonly value: string };
+      return [];
+    },
+    role: (role, ctx) => {
+      role satisfies 'settings' | 'editor' | 'preview';
+      ctx.scope satisfies {
+        readonly name: 'role';
+        readonly value: 'settings' | 'editor' | 'preview';
+      };
+      return [];
+    },
+  },
+  resolveTarget: {
+    editor: (docId) => {
+      docId satisfies string;
+      return 2;
+    },
+    preview: ({ projectId, tabId }) => {
+      projectId satisfies string;
+      tabId satisfies number;
+      return 3;
+    },
+    settings: () => 1,
+  },
+});
+
+// Function-form resolvers also work
+const mainWithFnResolvers = createMainService<AppSchema>({
+  resolveScope: (ctx) => {
+    if (ctx.scope.name === 'project') {
+      ctx.scope.value satisfies string;
+    } else if (ctx.scope.name === 'focused') {
+      ctx.scope satisfies { readonly name: 'focused' };
     }
     return [];
   },
-});
-void scopedMain;
-const mainService = useIpcRendererService('main');
-
-const subResult = mainService.invokeTo('getInfo', {
-  windowParams: ['sub', 'workspace'],
-  data: [1],
-});
-export type SubResult = Expect<Equal<typeof subResult, Promise<'sub-result'>>>;
-
-const otherResult = mainService.invokeTo('getInfo', {
-  windowParams: ['other', 'workspace'],
-  data: [true],
-});
-export type OtherResult = Expect<
-  Equal<typeof otherResult, Promise<'other-result'>>
->;
-
-// @ts-expect-error target selectors are mutually exclusive
-mainService.invokeTo('getInfo', {
-  webContentsId: 1,
-  windowParams: ['sub', 'workspace'],
-  data: [1],
-});
-
-// @ts-expect-error exactly one target selector is required
-mainService.invokeTo('getInfo', {
-  data: [1],
-});
-
-const commonResult = mainService.invokeTo('ping', {
-  windowParams: ['sub', 'workspace'],
-});
-export type CommonResult = Expect<Equal<typeof commonResult, Promise<'pong'>>>;
-
-const uniqueResult = mainService.invokeTo('subOnly', {
-  windowParams: ['sub', 'workspace'],
-  data: [true],
-});
-export type UniqueResult = Expect<Equal<typeof uniqueResult, Promise<number>>>;
-
-mainService.sendTo('otherNotice', {
-  windowParams: ['other', 'workspace'],
-  data: [true],
-});
-mainService.sendTo('commonNotice', {
-  windowParams: ['sub', 'workspace'],
-  data: ['value'],
-});
-mainService.broadcast('commonNotice', {
-  data: ['global'],
-});
-mainService.broadcast('refreshAll');
-mainService.broadcast('commonNotice', {
-  data: ['workspace'],
-  scope: {
-    kind: 'workspace',
-    workspaceId: 'workspace',
+  resolveTarget: (role, key?) => {
+    if (role === 'editor') {
+      key satisfies string | undefined;
+    }
+    return 1;
   },
 });
-mainService.receive('commonNotice', (context, value) => {
-  value satisfies string;
-  if (context.delivery.kind === 'broadcast') {
-    if (context.delivery.scope.kind === 'workspace') {
-      context.delivery.scope.workspaceId satisfies string;
-    }
-  } else {
-    context.delivery satisfies { readonly kind: 'direct' };
-  }
-});
+void mainWithFnResolvers;
+
+// Main -> Renderer invocations (singleton, keyed string, keyed object, webContentsId)
+const settingsInfo = main.to('settings').invoke('getInfo', 'a');
+export type MainSettingsInfo = Expect<
+  Equal<typeof settingsInfo, Promise<'settings-result'>>
+>;
+
+const editorInfo = main.to('editor', 'doc-1').invoke('getInfo', 42);
+export type MainEditorInfo = Expect<
+  Equal<typeof editorInfo, Promise<'editor-result'>>
+>;
+
+const previewInfo = main
+  .to('preview', { projectId: 'p1', tabId: 1 })
+  .invoke('getInfo', true);
+export type MainPreviewInfo = Expect<
+  Equal<typeof previewInfo, Promise<'preview-result'>>
+>;
+
+const directCommon = main.to({ webContentsId: 9 }).invoke('ping');
+export type DirectCommon = Expect<Equal<typeof directCommon, Promise<'pong'>>>;
+
+const directSpecific = main.to({ webContentsId: 9 }).invoke('getInfo', 'any');
+export type DirectSpecific = Expect<
+  Equal<typeof directSpecific, Promise<unknown>>
+>;
+
+// Main -> Renderer events and scoped broadcasts
+main.to('settings').send('settingsNotice', 'hi');
+main.to('editor', 'doc-1').send('editorNotice', 7);
+main.to('preview', { projectId: 'p1', tabId: 1 }).send('previewReload');
+main.to({ webContentsId: 9 }).send('commonNotice', 'direct-common');
+main.broadcast('commonNotice', 'all');
+main.broadcast('refreshAll');
+main.scope('all').broadcast('refreshAll');
+main.scope('project', 'p1').broadcast('commonNotice', 'proj');
+main.scope('role', 'editor').broadcast('commonNotice', 'editors');
+main.scope('focused').broadcast('refreshAll');
+
+// @ts-expect-error singleton role does not take a key
+main.to('settings', 'unexpected');
+
+// @ts-expect-error keyed role requires key
+main.to('editor');
+
+// @ts-expect-error wrong key type
+main.to('editor', 123);
+
+// @ts-expect-error void scope does not take value
+main.scope('focused', 'nope');
+
+// @ts-expect-error valued scope requires value
+main.scope('project');
+
+// @ts-expect-error unknown scope name
+main.scope('missing', 'x');
 
 // @ts-expect-error only common renderer events can be broadcast
-mainService.broadcast('subNotice', {
-  data: [1],
-});
+main.broadcast('editorNotice', 1);
 
-mainService.broadcast('commonNotice', {
-  // @ts-expect-error commonNotice requires a string payload
-  data: [1],
-});
+// Preload: must specify role when schema defines renderers
+// @ts-expect-error role type argument is required for multi-renderer schema
+createPreloadService<AppSchema>();
 
-mainService.broadcast('commonNotice', {
-  data: ['workspace'],
-  scope: {
-    kind: 'workspace',
-    // @ts-expect-error workspaceId must be a string
-    workspaceId: 1,
-  },
-});
+const settingsService = createPreloadService<AppSchema, 'settings'>();
+const editorService = createPreloadService<AppSchema, 'editor'>();
 
-mainService.broadcast('commonNotice', {
-  data: ['project'],
-  scope: {
-    kind: 'project',
-    // @ts-expect-error projectId must be a number
-    projectId: 'project',
-  },
-});
+// Singleton self-role cannot target itself
+// @ts-expect-error singleton settings cannot route to itself
+settingsService.to('settings');
 
-const unknownResult = mainService.invokeTo('getInfo', {
-  webContentsId: 1,
-  data: [{ callerSpecifiedTarget: true }],
-});
-export type UnknownResult = Expect<
-  Equal<typeof unknownResult, Promise<unknown>>
+// Keyed role CAN target another instance of the same role!
+const peerEditorInfo = editorService.to('editor', 'doc-2').invoke('getInfo', 7);
+export type PeerEditorInfo = Expect<
+  Equal<typeof peerEditorInfo, Promise<'editor-result'>>
 >;
 
-mainService.sendTo('subNotice', {
-  webContentsId: 1,
-  data: [{ callerSpecifiedTarget: true }],
+// Cross-role calls keep exact types
+const fromSettingsToEditor = settingsService
+  .to('editor', 'doc-1')
+  .with({ timeout: 500 })
+  .invoke('editorOnly', true);
+export type FromSettingsToEditor = Expect<
+  Equal<typeof fromSettingsToEditor, Promise<number>>
+>;
+
+// Preload listener context narrows source & delivery scope
+editorService.on('commonNotice', (ctx, value) => {
+  value satisfies string;
+  if (ctx.source.kind === 'main') {
+    ctx.source satisfies { readonly kind: 'main' };
+  } else {
+    ctx.source.webContentsId satisfies number;
+  }
+  if (ctx.delivery.kind === 'broadcast') {
+    if (ctx.delivery.scope.name === 'project') {
+      ctx.delivery.scope.value satisfies string;
+    } else if (ctx.delivery.scope.name === 'role') {
+      ctx.delivery.scope.value satisfies 'settings' | 'editor' | 'preview';
+    } else if (ctx.delivery.scope.name === 'focused') {
+      ctx.delivery.scope satisfies { readonly name: 'focused' };
+    } else {
+      ctx.delivery.scope satisfies { readonly name: 'all' };
+    }
+  } else {
+    ctx.delivery satisfies { readonly kind: 'direct' };
+  }
 });
 
-// @ts-expect-error requests cannot be sent as events
-mainService.sendTo('getInfo', {
-  windowParams: ['sub', 'workspace'],
-  data: [1],
+editorService.handle('editorOnly', (ctx, enabled) => {
+  ctx.channel satisfies 'editorOnly';
+  return enabled ? 1 : 0;
 });
 
-// @ts-expect-error events cannot be invoked
-mainService.invokeTo('subNotice', {
-  windowParams: ['sub', 'workspace'],
-  data: [1],
-});
+// @ts-expect-error editor cannot handle settings-only request
+editorService.handle('settingsOnly', () => true);
 
-// @ts-expect-error sub.getInfo accepts a number
-mainService.invokeTo('getInfo', {
-  windowParams: ['sub', 'workspace'],
-  data: [true],
-});
-
-mainService.invokeTo('getInfo', {
-  // @ts-expect-error the current renderer cannot target itself
-  windowParams: ['main', 'workspace'],
-  data: ['self'],
-});
-
-mainService.invokeTo('getInfo', {
-  // @ts-expect-error resolver requires the workspace id
-  windowParams: ['sub'],
-  data: [1],
-});
-
-// @ts-expect-error workspace id must be a string
-mainService.invokeTo('getInfo', {
-  windowParams: ['sub', 1],
-  data: [1],
-});
-
-// @ts-expect-error unknown request channel
-mainService.invokeTo('missing', {
-  webContentsId: 1,
-});
-
-// @ts-expect-error sendTo does not accept timeout
-mainService.sendTo('subNotice', {
-  windowParams: ['sub', 'workspace'],
-  data: [1],
-  timeout: 100,
-});
-
-type DirectRendererEndpoint = {
-  requests: {
-    unique: (id: string) => Promise<number>;
+// Numeric + string mixed renderer roles work
+interface MixedRoleSchema {
+  renderer: {
+    requests: { health: () => 'ok' };
   };
-  events: {
-    changed: (id: string) => void;
+  renderers: {
+    main: {
+      requests: { mainTask: () => string };
+    };
+    1: {
+      requests: { workerTask: (n: number) => number };
+    };
   };
-};
-
-declare const directService: IpcRendererService<DirectRendererEndpoint>;
-const directResult = directService.invokeTo('unique', {
-  webContentsId: 1,
-  data: ['id'],
-});
-export type DirectResult = Expect<Equal<typeof directResult, Promise<number>>>;
-
-directService.sendTo('changed', {
-  webContentsId: 1,
-  data: ['id'],
-});
-
-// @ts-expect-error direct event is not invokable
-directService.invokeTo('changed', {
-  webContentsId: 1,
-  data: ['id'],
-});
-
-type EmptyRequests = Record<never, never>;
-
-type EmptyEvents = Record<never, never>;
-
-interface EmptyEndpoint {
-  requests: EmptyRequests;
-  events: EmptyEvents;
 }
 
-interface StringRendererRequests {
-  textRequest: (value: string) => 'text-result';
-}
-
-interface StringRendererEndpoint {
-  requests: StringRendererRequests;
-  events: EmptyEvents;
-}
-
-interface NumericRendererRequests {
-  numericRequest: (value: number) => number;
-}
-
-interface NumericRendererEndpoint {
-  requests: NumericRendererRequests;
-  events: EmptyEvents;
-}
-
-type MixedRendererId = 'main' | 2;
-type MixedRendererSchema = MultiRenderersSchema<
-  MixedRendererId,
-  EmptyEndpoint,
-  {
-    main: StringRendererEndpoint;
-    2: NumericRendererEndpoint;
+const mixedMain = createMainService<MixedRoleSchema>({
+  resolveTarget: {
+    1: () => 2,
+    main: () => 1,
   },
-  EmptyEndpoint
->;
-type GetMixedWebContentsId = (
-  rendererId: MixedRendererId,
-  workspaceId: string,
-) => number | undefined;
-
-const useMixedRenderer = createForInterRenderers<
-  MixedRendererSchema,
-  GetMixedWebContentsId
->();
-const mixedMain = createMainForInterRenderers<
-  MixedRendererSchema,
-  GetMixedWebContentsId
->({
-  getWebContentsId: (_rendererId, _workspaceId) => 1,
 });
-const stringRenderer = useMixedRenderer('main');
-const numericRenderer = useMixedRenderer(2);
+const workerRes = mixedMain.to(1).invoke('workerTask', 5);
+export type WorkerRes = Expect<Equal<typeof workerRes, Promise<number>>>;
 
-const numericResult = stringRenderer.invokeTo('numericRequest', {
-  data: [2],
-  windowParams: [2, 'workspace'],
-});
-export type NumericResult = Expect<
-  Equal<typeof numericResult, Promise<number>>
->;
+const mixedPreloadMain = createPreloadService<MixedRoleSchema, 'main'>();
+const workerRes2 = mixedPreloadMain.to(1).invoke('workerTask', 10);
+export type WorkerRes2 = Expect<Equal<typeof workerRes2, Promise<number>>>;
 
-const numericMainResult = mixedMain.invoke('numericRequest', {
-  data: [2],
-  windowParams: [2, 'workspace'],
-});
-export type NumericMainResult = Expect<
-  Equal<typeof numericMainResult, Promise<number>>
->;
-
-const textResult = numericRenderer.invokeTo('textRequest', {
-  data: ['value'],
-  windowParams: ['main', 'workspace'],
-});
-export type TextResult = Expect<
-  Equal<typeof textResult, Promise<'text-result'>>
->;
-
-const textMainResult = mixedMain.invoke('textRequest', {
-  data: ['value'],
-  windowParams: ['main', 'workspace'],
-});
-export type TextMainResult = Expect<
-  Equal<typeof textMainResult, Promise<'text-result'>>
->;
-
-// @ts-expect-error renderer ids are limited to the declared string | number union
-useMixedRenderer(3);
-
-type ConflictingSchema = MultiRenderersSchema<
-  'only',
-  EmptyEndpoint,
-  {
-    only: {
-      requests: Record<never, never>;
+// Common-vs-specific channel conflict guard
+interface ConflictingSchema {
+  renderer: {
+    events: {
+      clash: (value: string) => void;
+    };
+  };
+  renderers: {
+    sub: {
       events: {
-        duplicateCommon: (value: number) => void;
+        clash: (value: number) => void;
       };
     };
-  },
-  {
-    requests: Record<never, never>;
-    events: {
-      duplicateCommon: (value: string) => void;
-    };
-  }
->;
-type GetConflictingWebContentsId = (rendererId: 'only') => number | undefined;
+  };
+}
 
-// @ts-expect-error common channels cannot be redeclared by a specific renderer
-createForInterRenderers<ConflictingSchema, GetConflictingWebContentsId>();
-
-// @ts-expect-error main rejects the same common/specified channel conflict
-createMainForInterRenderers<ConflictingSchema, GetConflictingWebContentsId>({
-  getWebContentsId: () => 1,
-  resolveBroadcastTargets: () => [],
+// @ts-expect-error common renderer event cannot be redeclared on a specific role
+createMainService<ConflictingSchema>({
+  resolveTarget: { sub: () => 1 },
 });
+
+// @ts-expect-error common renderer event cannot be redeclared on a specific role
+createPreloadService<ConflictingSchema, 'sub'>();

@@ -1,10 +1,12 @@
 export const IpcErrorCode = {
+  Aborted: 'IPC_ABORTED',
+  Forbidden: 'IPC_FORBIDDEN',
   HandlerAlreadyRegistered: 'IPC_HANDLER_ALREADY_REGISTERED',
   InvalidTarget: 'IPC_INVALID_TARGET',
   ProtocolError: 'IPC_PROTOCOL_ERROR',
   RemoteError: 'IPC_REMOTE_ERROR',
   SerializationError: 'IPC_SERIALIZATION_ERROR',
-  ServiceDestroyed: 'IPC_SERVICE_DESTROYED',
+  ServiceDisposed: 'IPC_SERVICE_DISPOSED',
   TargetNotFound: 'IPC_TARGET_NOT_FOUND',
   Timeout: 'IPC_TIMEOUT',
 } as const;
@@ -12,16 +14,16 @@ export const IpcErrorCode = {
 export type IpcErrorCode = (typeof IpcErrorCode)[keyof typeof IpcErrorCode];
 
 export interface IpcErrorOptions {
-  channel?: string;
-  requestId?: string;
-  targetWebContentsId?: number;
-  cause?: unknown;
+  readonly channel?: string;
+  readonly requestId?: string;
+  readonly targetWebContentsId?: number;
+  readonly cause?: unknown;
 }
 
 export interface SerializedIpcError {
-  code: string;
-  name: string;
-  message: string;
+  readonly code: string;
+  readonly name: string;
+  readonly message: string;
 }
 
 export class IpcError extends Error {
@@ -37,11 +39,7 @@ export class IpcError extends Error {
   ) {
     super(
       message,
-      options.cause === undefined
-        ? undefined
-        : {
-            cause: options.cause,
-          },
+      options.cause === undefined ? undefined : { cause: options.cause },
     );
     this.name = 'IpcError';
     this.code = code;

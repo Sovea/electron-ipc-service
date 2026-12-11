@@ -8,11 +8,7 @@ import {
   expect,
   type Page,
 } from '@playwright/test';
-import {
-  ipcChannelPrefix,
-  type RendererId,
-  rendererIds,
-} from '../app/src/schema';
+import { ipcNamespace, type RendererId, rendererIds } from '../app/src/schema';
 import { resolvePlaywrightElectronBridge } from '../support/playwright-electron';
 
 export type ElectronHarness = {
@@ -128,7 +124,6 @@ export const test = base.extend<Fixtures>({
       const playwrightBridge = resolvePlaywrightElectronBridge();
       const runId = randomUUID();
       const workspaceId = `workspace-${runId}`;
-      const channelPrefix = ipcChannelPrefix;
       const userDataDir = testInfo.outputPath('user-data');
       await mkdir(userDataDir, { recursive: true });
 
@@ -144,16 +139,23 @@ export const test = base.extend<Fixtures>({
 
       const launchEnvironment = { ...process.env };
       delete launchEnvironment.NO_COLOR;
+      const launchArgs = [
+        ...(process.env.ELECTRON_DISABLE_SANDBOX === '1'
+          ? ['--no-sandbox']
+          : []),
+        `--user-data-dir=${userDataDir}`,
+        '.',
+      ];
 
       let app: ElectronApplication;
       try {
         app = await electron.launch({
           executablePath,
-          args: [`--user-data-dir=${userDataDir}`, '.'],
+          args: launchArgs,
           cwd: consumerDir,
           env: {
             ...launchEnvironment,
-            E2E_CHANNEL_PREFIX: channelPrefix,
+            E2E_NAMESPACE: ipcNamespace,
             E2E_PLAYWRIGHT_ELECTRON_LOADER: playwrightBridge.loaderPath,
             E2E_PLAYWRIGHT_VERSION: playwrightBridge.version,
             E2E_USER_DATA_DIR: userDataDir,

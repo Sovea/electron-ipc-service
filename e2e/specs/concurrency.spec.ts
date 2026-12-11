@@ -11,8 +11,8 @@ test('concurrent out-of-order replies keep their request association', async ({
         Array.from({ length: 50 }, (_, index) =>
           driver.invokeTo('outOfOrder', {
             data: [index, ((index * 17) % 11) * 3],
+            target: { key: workspaceId, role: 'sub' },
             timeout: 1_000,
-            windowParams: ['sub', workspaceId],
           }),
         ),
       );

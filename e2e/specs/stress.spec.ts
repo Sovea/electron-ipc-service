@@ -31,8 +31,8 @@ test('@stress handles seeded high concurrency', async ({
         delays.map((delay, index) =>
           driver.invokeTo('outOfOrder', {
             data: [index, delay],
+            target: { key: workspaceId, role: 'sub' },
             timeout: 5_000,
-            windowParams: ['sub', workspaceId],
           }),
         ),
       );
