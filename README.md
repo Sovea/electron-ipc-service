@@ -1,7 +1,8 @@
 # Electron IPC Service
 
-Type-safe request-response, event, routing, and scoped broadcast IPC for
-Electron main and preload processes — with zero runtime dependencies, dual
+Type-safe request-response, event, routing, scoped broadcast, and
+`MessageChannelMain` (`MessagePort` + `Transferable`) IPC for Electron main,
+preload, renderer, and `UtilityProcess` — with zero runtime dependencies, dual
 ESM + CommonJS output, and an in-memory testing harness.
 
 ## Install
@@ -18,8 +19,8 @@ scripts.
 
 | Subpath | Purpose | Electron runtime import |
 | --- | --- | --- |
-| `@sovea/electron-ipc-service` | Shared types, error classes (`IpcError`, `IpcTimeoutError`, `IpcRemoteError`), and `IpcErrorCode` | None (renderer / shared-safe) |
-| `@sovea/electron-ipc-service/main` | `createService` for Electron Main | `ipcMain`, `webContents` (lazy / injectable) |
+| `@sovea/electron-ipc-service` | Shared types, `wrapPort`, error classes (`IpcError`, `IpcTimeoutError`, `IpcRemoteError`), and `IpcErrorCode` | None (Main / Preload / Renderer / Worker / `UtilityProcess` safe) |
+| `@sovea/electron-ipc-service/main` | `createService` for Electron Main | `ipcMain`, `webContents`, `MessageChannelMain` (lazy / injectable) |
 | `@sovea/electron-ipc-service/preload` | `createService` for Electron Preload | `ipcRenderer` (injectable) |
 | `@sovea/electron-ipc-service/testing` | `createTestEnv` in-memory test harness | None |
 
@@ -296,21 +297,197 @@ Timeout rules:
 
 Aborting `signal` rejects immediately with `IpcError` (`code: 'IPC_ABORTED'`).
 
+## MessagePort channels & `Transferable` streams
+
+For high-frequency streams, zero-copy binary payloads (`ArrayBuffer`,
+`ImageBitmap`, nested `MessagePort`), or direct Renderer <-> `UtilityProcess`
+links (such as local LLM inference or audio/video engines), declare a `ports`
+section on `main`, `renderer`, or any role in `renderers`:
+
+```typescript
+// ipc-schema.ts
+export interface LlmStreamPort {
+  // Optional handshake arguments passed to connect(...) / onConnect(...)
+  init: (modelId: string) => void;
+  // Handled by the onConnect side (server), called by the connect side (client)
+  server: {
+    requests: {
+      generate: (prompt: string) => { totalTokens: number };
+    };
+    events: {
+      cancel: () => void;
+    };
+  };
+  // Handled by the connect side (client), called by the onConnect side (server)
+  client: {
+    events: {
+      token: (chunk: string) => void;
+    };
+  };
+}
+
+export interface StreamIpc {
+  main: {
+    ports: {
+      llmStream: LlmStreamPort;
+    };
+  };
+  renderers: {
+    editor: {
+      key: string;
+      ports: {
+        canvasFrames: {
+          init: (fps: number) => void;
+          server: {
+            requests: {
+              processFrame: (buf: ArrayBuffer) => ArrayBuffer;
+            };
+            events: {
+              frame: (buf: ArrayBuffer) => void;
+            };
+          };
+          client: {
+            events: {
+              ack: (byteLength: number) => void;
+            };
+          };
+        };
+      };
+    };
+  };
+}
+```
+
+### Connecting & handing off to `UtilityProcess`
+
+`connect()` returns a raw `MessagePort` (on Preload) or `MessagePortMain` (on
+Main), and `onConnect()` receives the peer raw port. Because the handshake
+returns raw ports, Main can either consume the port directly **or** transfer it
+in one line to a `UtilityProcess` so streaming data bypasses Main completely:
+
+```typescript
+// main.ts
+import { utilityProcess } from 'electron';
+import { createService } from '@sovea/electron-ipc-service/main';
+import type { StreamIpc } from './ipc-schema.js';
+
+const llmWorker = utilityProcess.fork('./llm-worker.js');
+const ipc = createService<StreamIpc>({
+  resolveTarget: { editor: (id) => editorWindows.get(id) },
+});
+
+ipc.onConnect('llmStream', (_ctx, port, modelId) => {
+  // Hand off directly to UtilityProcess — zero per-token overhead in Main!
+  llmWorker.postMessage({ type: 'attach-llm', modelId }, [port]);
+});
+```
+
+```typescript
+// llm-worker.ts (UtilityProcess — zero Electron runtime import needed)
+import { wrapPort } from '@sovea/electron-ipc-service';
+import type { LlmStreamPort } from './ipc-schema.js';
+
+process.parentPort.on('message', (event) => {
+  if (event.data?.type !== 'attach-llm') return;
+  const port = wrapPort<LlmStreamPort, 'server'>(event.ports[0]);
+
+  port.handle('generate', async (_ctx, prompt) => {
+    for await (const chunk of runLocalModel(event.data.modelId, prompt)) {
+      port.send('token', chunk);
+    }
+    return { totalTokens: 128 };
+  });
+});
+```
+
+```typescript
+// preload.ts (or forward the raw MessagePort via window.postMessage to Main World)
+import { wrapPort } from '@sovea/electron-ipc-service';
+import { createService } from '@sovea/electron-ipc-service/preload';
+import type { LlmStreamPort, StreamIpc } from './ipc-schema.js';
+
+const ipc = createService<StreamIpc, 'editor'>();
+
+const rawPort = await ipc.connect('llmStream', 'qwen-7b');
+const port = wrapPort<LlmStreamPort, 'client'>(rawPort);
+
+port.on('token', (_ctx, chunk) => console.log(chunk));
+const summary = await port.invoke('generate', 'Explain MessagePort');
+port.close('done');
+```
+
+### Renderer <-> Renderer direct `Transferable`
+
+Renderers can open direct peer-to-peer ports via Main (`ipc.to(...).connect(...)`).
+After the handshake, messages and `Transferable` buffers flow directly between
+the two renderer processes without passing through Main:
+
+```typescript
+// Caller renderer
+const rawPeer = await ipc.to('editor', 'doc-2').connect('canvasFrames', 60);
+const peer = wrapPort<
+  StreamIpc['renderers']['editor']['ports']['canvasFrames'],
+  'client'
+>(rawPeer);
+
+const frame = new ArrayBuffer(1024 * 1024);
+peer.with({ transfer: [frame] }).send('frame', frame);
+// frame.byteLength === 0 (zero-copy ownership transferred)
+
+const processed = await peer
+  .with({ transfer: [inputBuf], timeout: 2_000 })
+  .invoke('processFrame', inputBuf);
+
+// Target renderer (inside onConnect)
+ipc.onConnect('canvasFrames', (_ctx, rawPort, fps) => {
+  const port = wrapPort<
+    StreamIpc['renderers']['editor']['ports']['canvasFrames'],
+    'server'
+  >(rawPort);
+  port.handle('processFrame', (reqCtx, buf) => {
+    const out = transform(buf);
+    reqCtx.transfer(out); // transfer reply buffer zero-copy
+    return out;
+  });
+});
+```
+
+`wrapPort` works identically on DOM `MessagePort`, Electron `MessagePortMain`,
+Web Workers, and Node.js `worker_threads.MessagePort`:
+
+- `autoStart` defaults to `true` and starts on a microtask so synchronous
+  `on()` / `handle()` registrations never miss buffered messages (pass
+  `{ autoStart: false }` and call `port.start()` manually for async setup).
+- `port.close(reason?)` notifies the remote peer via `port.onClose(({ remote, reason }) => ...)` and rejects all in-flight/subsequent calls with `IPC_PORT_CLOSED`.
+- If an `onConnect` handler throws or rejects, Main closes both ends of the
+  `MessageChannelMain` cleanly and rejects the caller's `connect()` with
+  `IpcRemoteError`.
+- **Electron `Transferable` note**: Zero-copy `ArrayBuffer` / `ImageBitmap`
+  transfer via `.with({ transfer })` and `ctx.transfer(...)` works whenever both
+  ends are DOM `MessagePort`s (Renderer <-> Renderer, Renderer <-> Web Worker).
+  When one end is Electron's `MessagePortMain` (Main or `UtilityProcess`), pass
+  `ArrayBuffer` / `Uint8Array` payloads directly without adding `ArrayBuffer` to
+  `transfer` — Electron's `MessagePortMain` only supports transferring
+  `MessagePort` instances.
+
 ## Handler context
 
-All handlers and listeners receive `(ctx, ...args)`:
+All handlers and listeners receive `(ctx, ...args)` (and `onConnect` handlers
+receive `(ctx, port, ...initArgs)`):
 
 - `MainRequestContext<C>`: `{ kind: 'request', channel, source: { kind: 'renderer', webContentsId }, event }`
 - `MainEventContext<C>`: `{ kind: 'event', channel, source: { kind: 'renderer', webContentsId }, event }`
+- `MainConnectContext<C>`: `{ kind: 'connect', channel, source: { kind: 'renderer', webContentsId }, event }`
 - `RendererRequestContext<C>`: `{ kind: 'request', channel, source: { kind: 'main' } | { kind: 'renderer', webContentsId }, event }`
-- `RendererEventContext<S, C>`: `{ kind: 'event', channel, source, delivery, event }`
+- `RendererEventContext<C, S>`: `{ kind: 'event', channel, source, delivery, event }`
   - `delivery`: `{ kind: 'direct' }` or `{ kind: 'broadcast', scope }`
   - `scope`: `{ name: 'all' }`, `{ name: 'activeWindow' }`, or `{ name: 'workspace', value: string }`
+- `RendererConnectContext<C>`: `{ kind: 'connect', channel, source: { kind: 'main' } | { kind: 'renderer', webContentsId }, event }`
 
 ## Errors & lifecycle
 
 Import error classes and codes from the root entry point (safe in Main, Preload,
-and Renderer):
+Renderer, Web Workers, and `UtilityProcess`):
 
 ```typescript
 import {
@@ -325,8 +502,9 @@ Stable `IpcErrorCode` values:
 
 - `IPC_ABORTED` — caller aborted via `AbortSignal`
 - `IPC_FORBIDDEN` — rejected by `mainFrameOnly` or `authorize`
-- `IPC_HANDLER_ALREADY_REGISTERED` — duplicate request handler for the same channel
+- `IPC_HANDLER_ALREADY_REGISTERED` — duplicate request or connect handler for the same channel
 - `IPC_INVALID_TARGET` — invalid target selector, missing resolver, or invalid target ID
+- `IPC_PORT_CLOSED` — `IpcPort` was closed locally or by the remote peer
 - `IPC_PROTOCOL_ERROR` — malformed envelope, invalid timeout, or missing handler
 - `IPC_REMOTE_ERROR` — uncaught error thrown by a remote handler (`IpcRemoteError`)
 - `IPC_SERIALIZATION_ERROR` — payload/reply could not be structured-cloned
@@ -336,14 +514,15 @@ Stable `IpcErrorCode` values:
 
 Lifecycle guarantees:
 
-- Registration methods (`handle`, `handleOnce`, `on`, `once`) return an
-  idempotent `Unsubscribe` function.
+- Registration methods (`handle`, `handleOnce`, `on`, `once`, `onConnect`,
+  `onConnectOnce`) return an idempotent `Unsubscribe` function.
 - `dispose()` removes all handlers, listeners, and internal channels owned by
-  that service and rejects all locally pending requests with
+  that service and rejects all locally pending requests and connections with
   `IPC_SERVICE_DISPOSED`.
-- In-flight routed requests reject immediately with `IPC_TARGET_NOT_FOUND` if
-  the target `WebContents` is destroyed, crashes (`render-process-gone`), or
-  performs a main-frame cross-document navigation (`did-start-navigation`).
+- In-flight routed requests and `connect()` calls reject immediately with
+  `IPC_TARGET_NOT_FOUND` if the target `WebContents` is destroyed, crashes
+  (`render-process-gone`), or performs a main-frame cross-document navigation
+  (`did-start-navigation`).
 - Replies are accepted only from the expected target `webContentsId`.
 - If a schema has only `main` (no routing / broadcast configured), zero
   internal system channels are registered on `ipcMain`.
@@ -354,7 +533,8 @@ Lifecycle guarantees:
   (`iframe` / `<webview>`) are rejected with `IPC_FORBIDDEN`. Set
   `mainFrameOnly: false` only if you intentionally handle subframe IPC.
 - **`authorize`** provides a centralized hook on Main for every `request`,
-  `event`, `route-request`, `route-event`, and `broadcast`.
+  `event`, `connect`, `route-request`, `route-event`, `route-connect`, and
+  `broadcast`.
 - **`namespace`** (default `'default'`) scopes wire channels to
   `@sovea/ipc:<namespace>:*` so multiple services can coexist cleanly. Do not
   treat `namespace` as a security boundary.
@@ -364,40 +544,46 @@ Lifecycle guarantees:
 ## Testing without Electron
 
 Use `@sovea/electron-ipc-service/testing` to run fast, deterministic unit tests
-for your IPC contracts and handlers in plain Node.js — no Electron binary
-needed:
+for your IPC contracts, handlers, and `MessagePort` streams in plain Node.js —
+no Electron binary needed:
 
 ```typescript
+import { wrapPort } from '@sovea/electron-ipc-service';
 import { createTestEnv } from '@sovea/electron-ipc-service/testing';
 import type { AppIpc } from './ipc-schema.js';
 
-const env = createTestEnv<AppIpc>();
+const env = createTestEnv();
 
-const editor = env.createRenderer('editor', { id: 10 });
-const mainWindow = env.createRenderer('main', { id: 1 });
+const editorWin = env.createWindow({ id: 10 });
+const mainWin = env.createWindow({ id: 1 });
 
-const main = env.createMain({
+const main = env.createMainService<AppIpc>({
   resolveTarget: {
-    main: () => mainWindow.webContentsId,
-    editor: () => editor.webContentsId,
+    main: () => mainWin.id,
+    editor: () => editorWin.id,
   },
   resolveScope: {
-    all: () => [mainWindow.webContentsId, editor.webContentsId],
+    all: () => [mainWin.id, editorWin.id],
   },
 });
 
-editor.service.handle('getSelection', () => 'selected text');
+const editorIpc = editorWin.createPreloadService<AppIpc, 'editor'>();
+const mainWinIpc = mainWin.createPreloadService<AppIpc, 'main'>();
 
-const result = await mainWindow.service
+editorIpc.handle('getSelection', () => 'selected text');
+
+const result = await mainWinIpc
   .to('editor', { workspaceId: 'ws-1' })
   .invoke('getSelection');
 // => 'selected text'
 
 // Simulate window lifecycle events:
-editor.navigate('https://example.com'); // rejects in-flight requests
-editor.destroy();
+editorWin.navigate('https://example.com'); // rejects in-flight requests/connects
+editorWin.destroy();
 
-env.dispose();
+mainWinIpc.dispose();
+editorIpc.dispose();
+main.dispose();
 ```
 
 ## Compatibility

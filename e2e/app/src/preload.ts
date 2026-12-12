@@ -1,4 +1,7 @@
-import type { RendererEventDelivery } from '@sovea/electron-ipc-service';
+import {
+  type RendererEventDelivery,
+  wrapPort,
+} from '@sovea/electron-ipc-service';
 import { createService } from '@sovea/electron-ipc-service/preload';
 import electron from 'electron';
 import type {
@@ -198,6 +201,36 @@ if (rendererId === 'sub') {
     });
   });
 
+  service.onConnect('peerStream', (context, rawPort, label) => {
+    recordHandle('peerStream', label, context.source);
+    const port = wrapPort<
+      E2ESchema['renderers']['sub']['ports']['peerStream'],
+      'server'
+    >(rawPort);
+    port.on('frame', (_evtCtx, buf) => {
+      port.send('ack', buf.byteLength);
+    });
+    port.handle('doubleBytes', (reqCtx, buf) => {
+      const view = new Uint8Array(buf);
+      const out = new Uint8Array(view.length);
+      for (let i = 0; i < view.length; i += 1) {
+        out[i] = view[i] * 2;
+      }
+      if (context.source.kind === 'renderer') {
+        reqCtx.transfer(out.buffer);
+      }
+      return out.buffer;
+    });
+  });
+  service.onConnect('rejectRendererPort', (context, _port, reason) => {
+    recordHandle('rejectRendererPort', reason, context.source);
+    throw new Error(reason);
+  });
+  service.onConnect('hangPort', (context) => {
+    recordHandle('hangPort', undefined, context.source);
+    return new Promise<void>(() => {});
+  });
+
   // Observe wire metadata separately without exposing raw ipcRenderer.
   ipcRenderer.prependListener(
     `${wirePrefix}renderer:evt:receiveMessage`,
@@ -259,6 +292,7 @@ if (rendererId === 'other') {
 }
 
 type DynamicTargetHandle = {
+  connect(channel: string, ...args: unknown[]): Promise<MessagePort>;
   invoke(channel: string, ...args: unknown[]): Promise<unknown>;
   send(channel: string, ...args: unknown[]): void;
   with(options: {
@@ -268,10 +302,12 @@ type DynamicTargetHandle = {
 };
 
 type DynamicPreloadService = {
+  connect(channel: string, ...args: unknown[]): Promise<MessagePort>;
   invoke(channel: string, ...args: unknown[]): Promise<unknown>;
   send(channel: string, ...args: unknown[]): void;
   to(...args: unknown[]): DynamicTargetHandle;
   with(options: { timeout?: number; signal?: AbortSignal }): {
+    connect(channel: string, ...args: unknown[]): Promise<MessagePort>;
     invoke(channel: string, ...args: unknown[]): Promise<unknown>;
     to(...args: unknown[]): DynamicTargetHandle;
   };
@@ -453,6 +489,87 @@ const driver: E2EDriver = {
           listenerCountAfter: ipcRenderer.listenerCount(requestChannel),
           listenerCountBefore,
         } as T;
+      }
+      case 'port-main-roundtrip': {
+        const session = typeof payload === 'string' ? payload : 'sess-1';
+        const rawPort = await runtimeService.connect('mainStream', session);
+        const port = wrapPort<
+          E2ESchema['main']['ports']['mainStream'],
+          'client'
+        >(rawPort);
+        const tokens: string[] = [];
+        try {
+          const pongReceived = new Promise<void>((resolve) => {
+            port.on('token', (_evtCtx, chunk) => {
+              tokens.push(chunk);
+              if (chunk === 'pong:7') {
+                resolve();
+              }
+            });
+          });
+          port.handle('checkClient', (_reqCtx, tag) => `client:${tag}`);
+
+          const echo = await port.invoke('echo', 'hi');
+          const buf = new Uint8Array([10, 20, 30, 40]).buffer;
+          const sum = await port.invoke('sumBuffer', buf);
+          port.send('ping', 7);
+          await pongReceived;
+
+          return {
+            echo,
+            sum,
+            tokens,
+          } as T;
+        } finally {
+          port.close('e2e-done');
+        }
+      }
+      case 'port-main-reject': {
+        const reason = typeof payload === 'string' ? payload : 'denied-main';
+        return (await captureError(() =>
+          runtimeService.connect('rejectMainPort', reason),
+        )) as T;
+      }
+      case 'port-peer-roundtrip': {
+        const label = typeof payload === 'string' ? payload : 'peer-1';
+        const rawPort = await runtimeService
+          .to('sub', workspaceId)
+          .connect('peerStream', label);
+        const port = wrapPort<
+          E2ESchema['renderers']['sub']['ports']['peerStream'],
+          'client'
+        >(rawPort);
+        try {
+          const ackPromise = new Promise<number>((resolve) => {
+            port.once('ack', (_evtCtx, len) => resolve(len));
+          });
+          const frameBuf = new Uint8Array([1, 2, 3, 4, 5]).buffer;
+          port.with({ transfer: [frameBuf] }).send('frame', frameBuf);
+          const frameNeutered = frameBuf.byteLength === 0;
+          const ackLen = await ackPromise;
+
+          const inputBuf = new Uint8Array([5, 10, 15]).buffer;
+          const outputBuf = await port
+            .with({ transfer: [inputBuf] })
+            .invoke('doubleBytes', inputBuf);
+          const inputNeutered = inputBuf.byteLength === 0;
+          return {
+            ackLen,
+            doubled: Array.from(new Uint8Array(outputBuf)),
+            frameNeutered,
+            inputNeutered,
+          } as T;
+        } finally {
+          port.close('peer-done');
+        }
+      }
+      case 'port-peer-reject': {
+        const reason = typeof payload === 'string' ? payload : 'denied-peer';
+        return (await captureError(() =>
+          runtimeService
+            .to('sub', workspaceId)
+            .connect('rejectRendererPort', reason),
+        )) as T;
       }
       default:
         throw new Error(`Unknown local control command: ${command}`);

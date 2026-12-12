@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { wrapPort } from '@sovea/electron-ipc-service';
 import {
   createService,
   type MainService,
@@ -102,6 +103,30 @@ function installService() {
   service.on('throwMainEvent', async () => {
     await Promise.resolve();
     throw new Error('main-event-boom');
+  });
+  service.onConnect('mainStream', (_context, rawPort, session) => {
+    const port = wrapPort<E2ESchema['main']['ports']['mainStream'], 'server'>(
+      rawPort,
+    );
+    port.send('token', `init:${session}`);
+    port.handle('echo', async (_reqCtx, value) => {
+      const tag = await port.invoke('checkClient', value);
+      return `${session}:${tag}`;
+    });
+    port.handle('sumBuffer', (_reqCtx, buf) => {
+      const view = new Uint8Array(buf);
+      let total = 0;
+      for (const byte of view) {
+        total += byte;
+      }
+      return total;
+    });
+    port.on('ping', (_evtCtx, n) => {
+      port.send('token', `pong:${n}`);
+    });
+  });
+  service.onConnect('rejectMainPort', (_context, _port, reason) => {
+    throw new Error(reason);
   });
   installRemovableHandler();
 }
@@ -323,6 +348,51 @@ async function handleControl(
           .broadcast(channel, ...data);
       }
       return true;
+    }
+    case 'connect-renderer-peer-stream': {
+      if (!service) {
+        throw new Error('Main IPC service is not available');
+      }
+      const label = typeof payload === 'string' ? payload : 'main-label';
+      const rawPort = await service
+        .to('sub', workspaceId)
+        .connect('peerStream', label);
+      const port = wrapPort<
+        E2ESchema['renderers']['sub']['ports']['peerStream'],
+        'client'
+      >(rawPort);
+      try {
+        const ackPromise = new Promise<number>((resolve) => {
+          port.once('ack', (_evtCtx, len) => resolve(len));
+        });
+        const frameBuf = new Uint8Array([3, 6, 9]).buffer;
+        port.send('frame', frameBuf);
+        const ackLen = await ackPromise;
+
+        const inputBuf = new Uint8Array([4, 8, 12]).buffer;
+        const outputBuf = await port.invoke('doubleBytes', inputBuf);
+        return {
+          ackLen,
+          doubled: Array.from(new Uint8Array(outputBuf)),
+        };
+      } finally {
+        port.close('main-done');
+      }
+    }
+    case 'connect-renderer-hang-error': {
+      const timeout =
+        typeof payload === 'number' && Number.isFinite(payload)
+          ? payload
+          : 5_000;
+      return captureError(() => {
+        if (!service) {
+          throw new Error('Main IPC service is not available');
+        }
+        return service
+          .to('sub', workspaceId)
+          .with({ timeout })
+          .connect('hangPort');
+      });
     }
     case 'reload-window': {
       const target = windows.get(assertRendererId(payload));

@@ -3,6 +3,7 @@ export const IpcErrorCode = {
   Forbidden: 'IPC_FORBIDDEN',
   HandlerAlreadyRegistered: 'IPC_HANDLER_ALREADY_REGISTERED',
   InvalidTarget: 'IPC_INVALID_TARGET',
+  PortClosed: 'IPC_PORT_CLOSED',
   ProtocolError: 'IPC_PROTOCOL_ERROR',
   RemoteError: 'IPC_REMOTE_ERROR',
   SerializationError: 'IPC_SERIALIZATION_ERROR',

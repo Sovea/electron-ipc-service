@@ -20,6 +20,31 @@ export interface E2ESchema {
       sameChannel: (value: string) => void;
       throwMainEvent: () => void;
     };
+    ports: {
+      mainStream: {
+        init: (session: string) => void;
+        server: {
+          requests: {
+            echo: (value: string) => string;
+            sumBuffer: (buf: ArrayBuffer) => number;
+          };
+          events: {
+            ping: (n: number) => void;
+          };
+        };
+        client: {
+          requests: {
+            checkClient: (tag: string) => string;
+          };
+          events: {
+            token: (chunk: string) => void;
+          };
+        };
+      };
+      rejectMainPort: {
+        init: (reason: string) => void;
+      };
+    };
   };
   renderer: {
     requests: {
@@ -52,6 +77,28 @@ export interface E2ESchema {
         receiveOnceMessage: (value: string) => void;
         throwRendererEvent: () => void;
         unsubscribedMessage: (value: string) => void;
+      };
+      ports: {
+        peerStream: {
+          init: (label: string) => void;
+          server: {
+            requests: {
+              doubleBytes: (buf: ArrayBuffer) => ArrayBuffer;
+            };
+            events: {
+              frame: (buf: ArrayBuffer) => void;
+            };
+          };
+          client: {
+            events: {
+              ack: (len: number) => void;
+            };
+          };
+        };
+        rejectRendererPort: {
+          init: (reason: string) => void;
+        };
+        hangPort: Record<string, never>;
       };
     };
     other: {

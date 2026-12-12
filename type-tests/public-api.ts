@@ -3,12 +3,19 @@ import {
   type IpcError,
   IpcErrorCode,
   type IpcErrorCode as IpcErrorCodeType,
+  type IpcPort,
   type IpcServiceBaseOptions,
+  type MainConnectContext,
   type MainEventContext,
   type MainRequestContext,
+  type PortCloseEvent,
+  type PortContract,
+  type RendererConnectContext,
   type RendererEventContext,
+  type RendererMessagePort,
   type RendererRequestContext,
   type Unsubscribe,
+  wrapPort,
 } from '@sovea/electron-ipc-service';
 import {
   createService as createMainService,
@@ -20,7 +27,11 @@ import {
   type PreloadService,
 } from '@sovea/electron-ipc-service/preload';
 import { createTestEnv } from '@sovea/electron-ipc-service/testing';
-import type { IpcMainEvent, IpcMainInvokeEvent } from 'electron';
+import type {
+  IpcMainEvent,
+  IpcMainInvokeEvent,
+  MessagePortMain,
+} from 'electron';
 
 // 1. Plain type & interface schemas without `extends IpcSchema`
 type SimpleSchema = {
@@ -257,8 +268,182 @@ const abortedCode = IpcErrorCode.Aborted;
 abortedCode satisfies 'IPC_ABORTED';
 const forbiddenCode = IpcErrorCode.Forbidden;
 forbiddenCode satisfies 'IPC_FORBIDDEN';
+const portClosedCode = IpcErrorCode.PortClosed;
+portClosedCode satisfies 'IPC_PORT_CLOSED';
 const typedCode: IpcErrorCodeType = code;
 void typedCode;
+
+// Port contracts, connect/onConnect, and zero-dep wrapPort
+interface LlmStreamPort {
+  init: (modelId: string) => void;
+  server: {
+    requests: {
+      generate: (prompt: string) => { totalTokens: number };
+    };
+    events: {
+      cancel: () => void;
+    };
+  };
+  client: {
+    requests: {
+      confirmTool: (name: string) => boolean;
+    };
+    events: {
+      token: (chunk: string) => void;
+      binaryChunk: (data: ArrayBuffer) => void;
+    };
+  };
+}
+
+interface PortSchema {
+  main: {
+    ports: {
+      llmStream: LlmStreamPort;
+      pingPort: {
+        server: {
+          requests: {
+            ping: () => 'pong';
+          };
+        };
+      };
+    };
+  };
+  renderer: {
+    ports: {
+      telemetry: {
+        init: (topic: string) => void;
+        server: {
+          events: {
+            sample: (value: number) => void;
+          };
+        };
+      };
+    };
+  };
+}
+
+const portMain = createMainService<PortSchema>({
+  authorize: (ctx) => {
+    const _action:
+      | 'request'
+      | 'event'
+      | 'connect'
+      | 'route-request'
+      | 'route-event'
+      | 'route-connect'
+      | 'broadcast' = ctx.action;
+    void _action;
+    return true;
+  },
+});
+
+portMain.onConnect('llmStream', (ctx, rawPort, modelId) => {
+  ctx satisfies MainConnectContext<'llmStream'>;
+  rawPort satisfies MessagePortMain;
+  modelId satisfies string;
+  const serverPort = wrapPort<LlmStreamPort, 'server'>(rawPort);
+  serverPort satisfies IpcPort<LlmStreamPort, 'server'>;
+  serverPort.handle('generate', (reqCtx, prompt) => {
+    prompt satisfies string;
+    reqCtx.channel satisfies 'generate';
+    reqCtx.transfer(new ArrayBuffer(8));
+    return { totalTokens: prompt.length };
+  });
+  serverPort.on('cancel', () => {});
+  serverPort.send('token', 'hello');
+  serverPort
+    .with({ transfer: [new ArrayBuffer(4)] })
+    .send('binaryChunk', new ArrayBuffer(4));
+  const ok: Promise<boolean> = serverPort.invoke('confirmTool', 'fs.read');
+  void ok;
+
+  // @ts-expect-error server cannot invoke server requests
+  serverPort.invoke('generate', 'bad');
+  // @ts-expect-error server cannot handle client requests
+  serverPort.handle('confirmTool', () => true);
+});
+
+portMain.onConnectOnce('pingPort', (_ctx, rawPort) => {
+  rawPort satisfies MessagePortMain;
+});
+
+const telemetryPortPromise: Promise<MessagePortMain> = portMain
+  .to({ webContentsId: 1 })
+  .connect('telemetry', 'cpu');
+void telemetryPortPromise;
+
+const portPreload = createPreloadService<PortSchema>();
+const llmPortPromise: Promise<RendererMessagePort> = portPreload.connect(
+  'llmStream',
+  'qwen-7b',
+);
+const timedPingPort: Promise<RendererMessagePort> = portPreload
+  .with({ timeout: 2_000 })
+  .connect('pingPort');
+void timedPingPort;
+
+void llmPortPromise.then((rawPort) => {
+  const clientPort = wrapPort<LlmStreamPort, 'client'>(rawPort);
+  const res: Promise<{ totalTokens: number }> = clientPort.invoke(
+    'generate',
+    'hi',
+  );
+  clientPort.send('cancel');
+  clientPort.on('token', (evtCtx, chunk) => {
+    evtCtx.channel satisfies 'token';
+    chunk satisfies string;
+  });
+  clientPort.handle('confirmTool', (_reqCtx, name) => name.length > 0);
+  clientPort.onClose((event) => {
+    event satisfies PortCloseEvent;
+    event.remote satisfies boolean;
+  });
+  clientPort.start();
+  clientPort.close('done');
+  clientPort.dispose();
+  const isClosed: boolean = clientPort.closed;
+  void res;
+  void isClosed;
+
+  // @ts-expect-error client cannot invoke client requests
+  clientPort.invoke('confirmTool', 'bad');
+  // @ts-expect-error client cannot handle server requests
+  clientPort.handle('generate', () => ({ totalTokens: 0 }));
+});
+
+portPreload.onConnect('telemetry', (ctx, rawPort, topic) => {
+  ctx satisfies RendererConnectContext<'telemetry'>;
+  rawPort satisfies RendererMessagePort;
+  topic satisfies string;
+});
+
+// @ts-expect-error missing required init argument for llmStream
+portPreload.connect('llmStream');
+
+// @ts-expect-error pingPort has no init arguments
+portPreload.connect('pingPort', 'unexpected');
+
+interface InvalidPortContractSchema {
+  main: {
+    ports: {
+      bad: {
+        extra: string;
+      };
+    };
+  };
+}
+
+// @ts-expect-error invalid port contract key is rejected
+createMainService<InvalidPortContractSchema>();
+
+const validContract: PortContract = {
+  server: { requests: { ok: () => true } },
+};
+void validContract;
+
+declare const nodeWorkerPort: import('node:worker_threads').MessagePort;
+const wrappedNodePort = wrapPort<LlmStreamPort, 'server'>(nodeWorkerPort);
+void wrappedNodePort;
 
 // @ts-expect-error createService is not exported from root
 import { createService as createFromRoot } from '@sovea/electron-ipc-service';

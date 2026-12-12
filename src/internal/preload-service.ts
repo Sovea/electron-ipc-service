@@ -12,19 +12,26 @@ import {
   serializeIpcError,
   toIpcError,
 } from './errors.js';
+import { safeClosePort } from './port.js';
 import {
   errorResponse,
   IPC_PROTOCOL_VERSION,
   isEventMetadata,
+  isIncomingPortConnectPayload,
+  isPortAcceptPayload,
   isRequestMetadata,
+  type MainConnectPayload,
   mainEventChannel,
+  mainPortChannel,
   mainRequestChannel,
   type RoutedBroadcastPayload,
+  type RoutedConnectPayload,
   type RoutedInvokePayload,
   type RoutedReplyMessage,
   type RoutedSendPayload,
   type RouteTargetWire,
   rendererEventChannel,
+  rendererPortChannel,
   rendererRequestChannel,
   type ScopeWire,
   successResponse,
@@ -35,7 +42,9 @@ import type {
   CallOptions,
   IpcRendererLike,
   PreloadServiceOptions,
+  RendererConnectContext,
   RendererEventContext,
+  RendererMessagePort,
   RendererRequestContext,
   Unsubscribe,
 } from './types.js';
@@ -54,9 +63,18 @@ function getOwnerMap(ipcRenderer: IpcRendererLike): Map<string, symbol> {
   return owners;
 }
 
+interface PendingPortAccept {
+  port?: RendererMessagePort;
+  settled: boolean;
+  readonly resolvePort: (port: RendererMessagePort) => void;
+  readonly rejectPort: (error: IpcError) => void;
+}
+
 export class PreloadIpcServiceImpl extends BaseIpcService {
   private readonly ipcRenderer: IpcRendererLike;
   private readonly ownerMap: Map<string, symbol>;
+  private readonly pendingPortAccepts = new Map<string, PendingPortAccept>();
+  private portAcceptRegistered = false;
 
   constructor(
     options: PreloadServiceOptions = {},
@@ -81,6 +99,10 @@ export class PreloadIpcServiceImpl extends BaseIpcService {
   send(channel: string, ...args: unknown[]): void {
     this.assertActive();
     this.sendMessage(mainEventChannel(this.prefix, channel), channel, ...args);
+  }
+
+  connect(channel: string, ...args: unknown[]): Promise<RendererMessagePort> {
+    return this.connectMain(channel, args, undefined);
   }
 
   to(...args: unknown[]) {
@@ -176,8 +198,84 @@ export class PreloadIpcServiceImpl extends BaseIpcService {
     return unsubscribe;
   }
 
+  onConnect(
+    channel: string,
+    listener: (
+      context: RendererConnectContext,
+      port: RendererMessagePort,
+      ...args: unknown[]
+    ) => unknown,
+  ): Unsubscribe {
+    this.assertActive();
+    const ipcChannel = rendererPortChannel(this.prefix, channel);
+    const wrapped = this.wrapConnectListener(channel, listener);
+    return this.registerRequestHandler(
+      channel,
+      ipcChannel,
+      () => {
+        this.ipcRenderer.on(ipcChannel, wrapped);
+      },
+      () => {
+        this.ipcRenderer.off(ipcChannel, wrapped);
+      },
+    );
+  }
+
+  onConnectOnce(
+    channel: string,
+    listener: (
+      context: RendererConnectContext,
+      port: RendererMessagePort,
+      ...args: unknown[]
+    ) => unknown,
+  ): Unsubscribe {
+    this.assertActive();
+    const ipcChannel = rendererPortChannel(this.prefix, channel);
+    let unsubscribe: Unsubscribe = () => {};
+    const wrapped = this.wrapConnectListener(channel, listener, () => {
+      unsubscribe();
+    });
+    unsubscribe = this.registerRequestHandler(
+      channel,
+      ipcChannel,
+      () => {
+        this.ipcRenderer.once(ipcChannel, wrapped);
+      },
+      () => {
+        this.ipcRenderer.off(ipcChannel, wrapped);
+      },
+    );
+    return unsubscribe;
+  }
+
+  override dispose(): void {
+    if (this.isDisposed) {
+      return;
+    }
+    for (const [connectionId, pending] of Array.from(
+      this.pendingPortAccepts.entries(),
+    )) {
+      this.pendingPortAccepts.delete(connectionId);
+      pending.settled = true;
+      safeClosePort(pending.port);
+      pending.rejectPort(
+        new IpcError(
+          IpcErrorCode.ServiceDisposed,
+          'IPC service has been disposed',
+          { requestId: connectionId },
+        ),
+      );
+    }
+    super.dispose();
+  }
+
   private createCallHandle(callOptions: CallOptions) {
     return {
+      connect: (
+        channel: string,
+        ...args: unknown[]
+      ): Promise<RendererMessagePort> =>
+        this.connectMain(channel, args, callOptions),
       invoke: (channel: string, ...args: unknown[]): Promise<unknown> =>
         this.invokeMain(channel, args, callOptions),
       to: (...args: unknown[]) =>
@@ -192,6 +290,11 @@ export class PreloadIpcServiceImpl extends BaseIpcService {
     callOptions: CallOptions | undefined,
   ) {
     return {
+      connect: (
+        channel: string,
+        ...args: unknown[]
+      ): Promise<RendererMessagePort> =>
+        this.connectTarget(target, channel, args, callOptions),
       invoke: (channel: string, ...args: unknown[]): Promise<unknown> =>
         this.invokeTarget(target, channel, args, callOptions),
       send: (channel: string, ...args: unknown[]): void => {
@@ -214,6 +317,170 @@ export class PreloadIpcServiceImpl extends BaseIpcService {
           mergeCallOptions(callOptions, override),
         ),
     };
+  }
+
+  private ensurePortAcceptListener(): void {
+    if (this.portAcceptRegistered) {
+      return;
+    }
+    this.portAcceptRegistered = true;
+    const ipcChannel = systemChannel(this.prefix, 'port-accept');
+    const listener = (event: IpcRendererEvent, payload: unknown) => {
+      const port = event.ports?.[0];
+      if (!isPortAcceptPayload(payload)) {
+        safeClosePort(port);
+        this.reportError(
+          new IpcError(
+            IpcErrorCode.ProtocolError,
+            'Received an invalid IPC port-accept message',
+          ),
+        );
+        return;
+      }
+
+      const pending = this.pendingPortAccepts.get(payload.connectionId);
+      if (!pending || pending.settled) {
+        safeClosePort(port);
+        return;
+      }
+
+      if (!port) {
+        pending.settled = true;
+        this.pendingPortAccepts.delete(payload.connectionId);
+        pending.rejectPort(
+          new IpcError(
+            IpcErrorCode.ProtocolError,
+            'IPC port-accept message did not include a MessagePort',
+            { requestId: payload.connectionId },
+          ),
+        );
+        return;
+      }
+
+      pending.port = port;
+      pending.resolvePort(port);
+    };
+
+    this.ipcRenderer.on(ipcChannel, listener);
+    this.ownRegistration(() => {
+      this.portAcceptRegistered = false;
+      this.ipcRenderer.off(ipcChannel, listener);
+    });
+  }
+
+  private connectMain(
+    channel: string,
+    args: readonly unknown[],
+    callOptions: CallOptions | undefined,
+  ): Promise<RendererMessagePort> {
+    return this.performConnect(
+      channel,
+      (connectionId) => ({
+        ipcChannel: mainPortChannel(this.prefix, channel),
+        payload: {
+          args,
+          connectionId,
+          version: IPC_PROTOCOL_VERSION,
+        } satisfies MainConnectPayload,
+      }),
+      callOptions,
+      undefined,
+    );
+  }
+
+  private connectTarget(
+    target: RouteTargetWire,
+    channel: string,
+    args: readonly unknown[],
+    callOptions: CallOptions | undefined,
+  ): Promise<RendererMessagePort> {
+    const targetWebContentsId =
+      target.kind === 'webContentsId' ? target.webContentsId : undefined;
+    return this.performConnect(
+      channel,
+      (connectionId, timeout) => ({
+        ipcChannel: systemChannel(this.prefix, 'connect-to'),
+        payload: {
+          args,
+          channel,
+          connectionId,
+          target,
+          timeout,
+          version: IPC_PROTOCOL_VERSION,
+        } satisfies RoutedConnectPayload,
+      }),
+      callOptions,
+      targetWebContentsId,
+    );
+  }
+
+  private async performConnect(
+    channel: string,
+    buildRequest: (
+      connectionId: string,
+      timeout: number,
+    ) => { readonly ipcChannel: string; readonly payload: unknown },
+    callOptions: CallOptions | undefined,
+    targetWebContentsId: number | undefined,
+  ): Promise<RendererMessagePort> {
+    this.assertActive();
+    const timeout = this.resolveTimeout(callOptions?.timeout);
+    if (callOptions?.signal?.aborted) {
+      throw this.abortError(
+        channel,
+        undefined,
+        targetWebContentsId,
+        callOptions.signal.reason,
+      );
+    }
+
+    this.ensurePortAcceptListener();
+    const connectionId = this.generateId();
+
+    let resolvePort!: (port: RendererMessagePort) => void;
+    let rejectPort!: (error: IpcError) => void;
+    const portPromise = new Promise<RendererMessagePort>((resolve, reject) => {
+      resolvePort = resolve;
+      rejectPort = reject;
+    });
+    portPromise.catch(() => {});
+
+    const pending: PendingPortAccept = {
+      rejectPort,
+      resolvePort,
+      settled: false,
+    };
+    this.pendingPortAccepts.set(connectionId, pending);
+
+    try {
+      const { ipcChannel, payload } = buildRequest(connectionId, timeout);
+      const invokePromise = this.ipcRenderer
+        .invoke(ipcChannel, payload)
+        .then((response) =>
+          unwrapResponse(response, { channel, requestId: connectionId }),
+        );
+      const operation = Promise.all([invokePromise, portPromise]).then(
+        ([, port]) => port,
+      );
+      const port = await this.waitForRequest(operation, {
+        channel,
+        signal: callOptions?.signal,
+        targetWebContentsId,
+        timeout,
+      });
+      pending.settled = true;
+      this.pendingPortAccepts.delete(connectionId);
+      return port;
+    } catch (error) {
+      pending.settled = true;
+      this.pendingPortAccepts.delete(connectionId);
+      safeClosePort(pending.port);
+      throw toIpcError(error, IpcErrorCode.ProtocolError, {
+        channel,
+        requestId: connectionId,
+        targetWebContentsId,
+      });
+    }
   }
 
   private async invokeMain(
@@ -424,6 +691,76 @@ export class PreloadIpcServiceImpl extends BaseIpcService {
       } catch (error) {
         this.reportError(error, { channel });
       }
+    };
+  }
+
+  private wrapConnectListener(
+    channel: string,
+    listener: (
+      context: RendererConnectContext,
+      port: RendererMessagePort,
+      ...args: unknown[]
+    ) => unknown,
+    onReceive?: () => void,
+  ) {
+    return (event: IpcRendererEvent, payload: unknown) => {
+      onReceive?.();
+      const port = event.ports?.[0];
+      if (!isIncomingPortConnectPayload(payload)) {
+        safeClosePort(port);
+        this.reportError(
+          new IpcError(
+            IpcErrorCode.ProtocolError,
+            `Received an invalid port connect request for "${channel}"`,
+            { channel },
+          ),
+        );
+        return;
+      }
+
+      if (!port) {
+        this.sendReply(
+          payload.connectionId,
+          channel,
+          errorResponse(
+            serializeIpcError(
+              new IpcError(
+                IpcErrorCode.ProtocolError,
+                `Received a port connect request for "${channel}" without a MessagePort`,
+                { channel, requestId: payload.connectionId },
+              ),
+            ),
+          ),
+        );
+        return;
+      }
+
+      const context: RendererConnectContext = {
+        channel,
+        event,
+        kind: 'connect',
+        source: payload.source,
+      };
+
+      void (async () => {
+        try {
+          await withTimeout(
+            Promise.resolve().then(() =>
+              listener(context, port, ...payload.args),
+            ),
+            payload.timeout,
+            () => this.timeoutError(channel, payload.connectionId),
+          );
+          this.sendReply(payload.connectionId, channel, successResponse(true));
+        } catch (error) {
+          safeClosePort(port);
+          this.sendReply(
+            payload.connectionId,
+            channel,
+            errorResponse(serializeIpcError(error)),
+          );
+        }
+      })();
     };
   }
 

@@ -1,5 +1,9 @@
 import { createRequire } from 'node:module';
-import type { IpcMainEvent, IpcMainInvokeEvent } from 'electron';
+import type {
+  IpcMainEvent,
+  IpcMainInvokeEvent,
+  MessagePortMain,
+} from 'electron';
 import {
   BaseIpcService,
   mergeCallOptions,
@@ -12,22 +16,29 @@ import {
   serializeIpcError,
   toIpcError,
 } from './errors.js';
+import { safeClosePort } from './port.js';
 import {
   errorResponse,
+  type IncomingPortConnectPayload,
   IPC_PROTOCOL_VERSION,
   type IpcResponse,
+  isMainConnectPayload,
   isReplyMessage,
   isRouteTargetWire,
   isScopeWire,
   mainEventChannel,
+  mainPortChannel,
   mainRequestChannel,
+  type PortAcceptPayload,
   type RoutedBroadcastPayload,
+  type RoutedConnectPayload,
   type RoutedEventMetadata,
   type RoutedInvokePayload,
   type RoutedRequestMetadata,
   type RoutedSendPayload,
   type RouteTargetWire,
   rendererEventChannel,
+  rendererPortChannel,
   rendererRequestChannel,
   type ScopeWire,
   successResponse,
@@ -42,11 +53,14 @@ import type {
   CallOptions,
   IpcMainLike,
   IpcSource,
+  MainConnectContext,
   MainEventContext,
   MainRequestContext,
   MainService,
   MainServiceArgs,
   MainServiceCommonOptions,
+  MessageChannelPair,
+  RawMessagePort,
   Unsubscribe,
   ValidateIpcSchema,
   WebContentsLike,
@@ -56,6 +70,7 @@ import type {
 interface ElectronMainApi {
   readonly ipcMain?: IpcMainLike;
   readonly webContents?: WebContentsLookup;
+  readonly MessageChannelMain?: new () => MessageChannelPair<RawMessagePort>;
 }
 
 function loadElectronMain(): ElectronMainApi | undefined {
@@ -133,6 +148,8 @@ interface TargetTracker {
 class MainIpcServiceImpl extends BaseIpcService {
   private readonly ipcMain: IpcMainLike;
   private readonly webContentsLookup: WebContentsLookup;
+  private readonly createMessageChannelOption?: () => MessageChannelPair<RawMessagePort>;
+  private readonly electronMessageChannelMain?: new () => MessageChannelPair<RawMessagePort>;
   private readonly mainFrameOnly: boolean;
   private readonly authorize?: MainServiceCommonOptions['authorize'];
   private readonly resolveTargetOption?: RuntimeTargetResolver;
@@ -146,7 +163,9 @@ class MainIpcServiceImpl extends BaseIpcService {
   constructor(options: RuntimeMainOptions = {}) {
     super(options);
     const electronApi =
-      !options.ipcMain || !options.webContents ? loadElectronMain() : undefined;
+      !options.ipcMain || !options.webContents || !options.createMessageChannel
+        ? loadElectronMain()
+        : undefined;
     const ipcMain = options.ipcMain ?? electronApi?.ipcMain;
     const webContentsLookup = options.webContents ?? electronApi?.webContents;
     if (!ipcMain) {
@@ -164,6 +183,8 @@ class MainIpcServiceImpl extends BaseIpcService {
 
     this.ipcMain = ipcMain;
     this.webContentsLookup = webContentsLookup;
+    this.createMessageChannelOption = options.createMessageChannel;
+    this.electronMessageChannelMain = electronApi?.MessageChannelMain;
     this.mainFrameOnly = options.mainFrameOnly ?? true;
     this.authorize = options.authorize;
     this.resolveTargetOption = options.resolveTarget;
@@ -179,6 +200,7 @@ class MainIpcServiceImpl extends BaseIpcService {
         this.ensureReplyHandler();
         this.internalDisposers.push(this.installInvokeToHandler());
         this.internalDisposers.push(this.installSendToHandler());
+        this.internalDisposers.push(this.installConnectToHandler());
       }
       if (allowRendererBroadcast) {
         this.internalDisposers.push(this.installBroadcastHandler());
@@ -341,6 +363,42 @@ class MainIpcServiceImpl extends BaseIpcService {
     return unsubscribe;
   }
 
+  onConnect(
+    channel: string,
+    listener: (
+      context: MainConnectContext,
+      port: MessagePortMain,
+      ...args: unknown[]
+    ) => unknown,
+  ): Unsubscribe {
+    this.assertActive();
+    const ipcChannel = mainPortChannel(this.prefix, channel);
+    const wrapped = this.wrapConnectListener(channel, listener);
+    return this.registerRequestHandler(channel, ipcChannel, () => {
+      this.ipcMain.handle(ipcChannel, wrapped);
+    });
+  }
+
+  onConnectOnce(
+    channel: string,
+    listener: (
+      context: MainConnectContext,
+      port: MessagePortMain,
+      ...args: unknown[]
+    ) => unknown,
+  ): Unsubscribe {
+    this.assertActive();
+    const ipcChannel = mainPortChannel(this.prefix, channel);
+    let unsubscribe: Unsubscribe = () => {};
+    const wrapped = this.wrapConnectListener(channel, listener, () => {
+      unsubscribe();
+    });
+    unsubscribe = this.registerRequestHandler(channel, ipcChannel, () => {
+      this.ipcMain.handleOnce(ipcChannel, wrapped);
+    });
+    return unsubscribe;
+  }
+
   to(...args: unknown[]) {
     return this.createTargetHandle(parseTargetCallArgs(args), undefined);
   }
@@ -377,6 +435,98 @@ class MainIpcServiceImpl extends BaseIpcService {
     this.disposeInternalHandlers();
   }
 
+  private wrapConnectListener(
+    channel: string,
+    listener: (
+      context: MainConnectContext,
+      port: MessagePortMain,
+      ...args: unknown[]
+    ) => unknown,
+    onReceive?: () => void,
+  ) {
+    return async (
+      event: IpcMainInvokeEvent,
+      payload: unknown,
+    ): Promise<IpcResponse> => {
+      onReceive?.();
+      let port1: RawMessagePort | undefined;
+      let port2: RawMessagePort | undefined;
+      try {
+        this.assertMainFrame(event, channel);
+        if (!isMainConnectPayload(payload)) {
+          throw new IpcError(
+            IpcErrorCode.ProtocolError,
+            `Received an invalid port connect payload for "${channel}"`,
+            { channel },
+          );
+        }
+        const source = {
+          kind: 'renderer' as const,
+          webContentsId: event.sender.id,
+        };
+        await this.assertAuthorized({
+          action: 'connect',
+          channel,
+          event,
+          source,
+        });
+        const pair = this.createMessageChannel(channel);
+        port1 = pair.port1;
+        port2 = pair.port2;
+        const context: MainConnectContext = {
+          channel,
+          event,
+          kind: 'connect',
+          source,
+        };
+        await listener(
+          context,
+          port2 as unknown as MessagePortMain,
+          ...payload.args,
+        );
+        if (this.isDisposed) {
+          throw new IpcError(
+            IpcErrorCode.ServiceDisposed,
+            'IPC service has been disposed',
+            { channel, requestId: payload.connectionId },
+          );
+        }
+        if (event.sender.isDestroyed()) {
+          throw new IpcError(
+            IpcErrorCode.TargetNotFound,
+            `webContents with id ${event.sender.id} was destroyed`,
+            {
+              channel,
+              requestId: payload.connectionId,
+              targetWebContentsId: event.sender.id,
+            },
+          );
+        }
+        const acceptPayload: PortAcceptPayload = {
+          connectionId: payload.connectionId,
+          version: IPC_PROTOCOL_VERSION,
+        };
+        this.postPortToTarget(
+          event.sender as unknown as WebContentsLike,
+          systemChannel(this.prefix, 'port-accept'),
+          acceptPayload,
+          port1,
+          {
+            channel,
+            requestId: payload.connectionId,
+            targetWebContentsId: event.sender.id,
+          },
+        );
+        port1 = undefined;
+        return successResponse(true);
+      } catch (error) {
+        safeClosePort(port1);
+        safeClosePort(port2);
+        return errorResponse(serializeIpcError(error));
+      }
+    };
+  }
+
   private createCallHandle(callOptions: CallOptions) {
     return {
       to: (...args: unknown[]) =>
@@ -391,6 +541,20 @@ class MainIpcServiceImpl extends BaseIpcService {
     callOptions: CallOptions | undefined,
   ) {
     return {
+      connect: async (
+        channel: string,
+        ...args: unknown[]
+      ): Promise<MessagePortMain> => {
+        this.assertActive();
+        this.assertChannelName(channel);
+        return (await this.dispatchConnect(
+          { kind: 'main' },
+          channel,
+          target,
+          args,
+          callOptions,
+        )) as unknown as MessagePortMain;
+      },
       invoke: async (channel: string, ...args: unknown[]): Promise<unknown> => {
         this.assertActive();
         this.assertChannelName(channel);
@@ -603,6 +767,218 @@ class MainIpcServiceImpl extends BaseIpcService {
     return () => {
       this.ipcMain.off(ipcChannel, listener);
     };
+  }
+
+  private installConnectToHandler(): Unsubscribe {
+    const ipcChannel = systemChannel(this.prefix, 'connect-to');
+    const listener = async (
+      event: IpcMainInvokeEvent,
+      payload: unknown,
+    ): Promise<IpcResponse> => {
+      let port1: RawMessagePort | undefined;
+      try {
+        this.assertMainFrame(event);
+        const parsed = this.parseRoutedConnectPayload(payload);
+        const source = {
+          kind: 'renderer' as const,
+          webContentsId: event.sender.id,
+        };
+        await this.assertAuthorized({
+          action: 'route-connect',
+          channel: parsed.channel,
+          event,
+          source,
+          target: toAuthorizeTarget(parsed.target),
+        });
+        port1 = await this.dispatchConnect(
+          source,
+          parsed.channel,
+          parsed.target,
+          parsed.args,
+          { timeout: parsed.timeout },
+        );
+        if (this.isDisposed) {
+          throw new IpcError(
+            IpcErrorCode.ServiceDisposed,
+            'IPC service has been disposed',
+            { channel: parsed.channel, requestId: parsed.connectionId },
+          );
+        }
+        if (event.sender.isDestroyed()) {
+          throw new IpcError(
+            IpcErrorCode.TargetNotFound,
+            `webContents with id ${event.sender.id} was destroyed`,
+            {
+              channel: parsed.channel,
+              requestId: parsed.connectionId,
+              targetWebContentsId: event.sender.id,
+            },
+          );
+        }
+        const acceptPayload: PortAcceptPayload = {
+          connectionId: parsed.connectionId,
+          version: IPC_PROTOCOL_VERSION,
+        };
+        this.postPortToTarget(
+          event.sender as unknown as WebContentsLike,
+          systemChannel(this.prefix, 'port-accept'),
+          acceptPayload,
+          port1,
+          {
+            channel: parsed.channel,
+            requestId: parsed.connectionId,
+            targetWebContentsId: event.sender.id,
+          },
+        );
+        port1 = undefined;
+        return successResponse(true);
+      } catch (error) {
+        safeClosePort(port1);
+        return errorResponse(serializeIpcError(error));
+      }
+    };
+
+    this.ipcMain.handle(ipcChannel, listener);
+    return () => {
+      this.ipcMain.removeHandler(ipcChannel);
+    };
+  }
+
+  private dispatchConnect(
+    source: IpcSource,
+    channel: string,
+    targetWire: RouteTargetWire,
+    args: readonly unknown[],
+    callOptions?: CallOptions,
+  ): Promise<RawMessagePort> {
+    this.assertActive();
+    if (callOptions?.signal?.aborted) {
+      return Promise.reject(
+        this.abortError(
+          channel,
+          undefined,
+          undefined,
+          callOptions.signal.reason,
+        ),
+      );
+    }
+
+    this.ensureReplyHandler();
+    const target = this.resolveTargetWebContents(targetWire, channel);
+    const targetWebContentsId = target.id;
+    const connectionId = this.generateId();
+    const timeout = this.resolveTimeout(callOptions?.timeout);
+    const { port1, port2 } = this.createMessageChannel(channel);
+    const payload: IncomingPortConnectPayload = {
+      args,
+      connectionId,
+      source,
+      timeout,
+      version: IPC_PROTOCOL_VERSION,
+    };
+
+    return new Promise<RawMessagePort>((resolve, reject) => {
+      let cleanupTarget: Unsubscribe | undefined;
+      let cleanupSignal: Unsubscribe | undefined;
+
+      const timer = this.createTimeout(timeout, () => {
+        this.rejectPendingRequest(
+          connectionId,
+          this.timeoutError(channel, connectionId, targetWebContentsId),
+        );
+      });
+
+      const signal = callOptions?.signal;
+      if (signal) {
+        const onAbort = () => {
+          this.rejectPendingRequest(
+            connectionId,
+            this.abortError(
+              channel,
+              connectionId,
+              targetWebContentsId,
+              signal.reason,
+            ),
+          );
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        cleanupSignal = () => {
+          signal.removeEventListener('abort', onAbort);
+        };
+      }
+
+      const cleanup = () => {
+        cleanupSignal?.();
+        cleanupTarget?.();
+      };
+
+      try {
+        cleanupTarget = this.trackTargetRequest(target, connectionId);
+        this.addPendingRequest(connectionId, {
+          channel,
+          cleanup,
+          reject: (error) => {
+            safeClosePort(port1);
+            reject(error);
+          },
+          resolve: (data) => {
+            try {
+              unwrapResponse(data, { channel, requestId: connectionId });
+              resolve(port1);
+            } catch (error) {
+              safeClosePort(port1);
+              reject(
+                toIpcError(error, IpcErrorCode.ProtocolError, {
+                  channel,
+                  requestId: connectionId,
+                  targetWebContentsId,
+                }),
+              );
+            }
+          },
+          targetWebContentsId,
+          timeout: timer,
+        });
+
+        if (target.isDestroyed()) {
+          safeClosePort(port2);
+          this.rejectPendingRequest(
+            connectionId,
+            new IpcError(
+              IpcErrorCode.TargetNotFound,
+              `webContents with id ${targetWebContentsId} was destroyed`,
+              { channel, requestId: connectionId, targetWebContentsId },
+            ),
+          );
+          return;
+        }
+
+        this.postPortToTarget(
+          target,
+          rendererPortChannel(this.prefix, channel),
+          payload,
+          port2,
+          { channel, requestId: connectionId, targetWebContentsId },
+        );
+      } catch (error) {
+        safeClosePort(port1);
+        safeClosePort(port2);
+        cleanup();
+        if (timer) {
+          clearTimeout(timer);
+        }
+        const ipcError = toIpcError(error, IpcErrorCode.TargetNotFound, {
+          channel,
+          requestId: connectionId,
+          targetWebContentsId,
+        });
+        if (this.getPendingRequest(connectionId)) {
+          this.rejectPendingRequest(connectionId, ipcError);
+        } else {
+          reject(ipcError);
+        }
+      }
+    });
   }
 
   private dispatchRequest(
@@ -1024,6 +1400,64 @@ class MainIpcServiceImpl extends BaseIpcService {
     }
   }
 
+  private createMessageChannel(
+    channel: string,
+  ): MessageChannelPair<RawMessagePort> {
+    let pair: MessageChannelPair<RawMessagePort> | undefined;
+    if (this.createMessageChannelOption) {
+      pair = this.createMessageChannelOption();
+    } else if (this.electronMessageChannelMain) {
+      pair = new this.electronMessageChannelMain();
+    } else {
+      throw new IpcError(
+        IpcErrorCode.ProtocolError,
+        'Electron MessageChannelMain is unavailable. Call createService() inside Electron Main or provide options.createMessageChannel.',
+        { channel },
+      );
+    }
+    if (!pair || !pair.port1 || !pair.port2) {
+      throw new IpcError(
+        IpcErrorCode.ProtocolError,
+        'createMessageChannel must return a { port1, port2 } pair',
+        { channel },
+      );
+    }
+    return pair;
+  }
+
+  private postPortToTarget(
+    target: WebContentsLike,
+    ipcChannel: string,
+    message: unknown,
+    port: RawMessagePort,
+    options: {
+      readonly channel: string;
+      readonly requestId?: string;
+      readonly targetWebContentsId: number;
+    },
+  ): void {
+    if (typeof target.postMessage !== 'function') {
+      throw new IpcError(
+        IpcErrorCode.ProtocolError,
+        'Target webContents.postMessage is unavailable',
+        options,
+      );
+    }
+    try {
+      target.postMessage(ipcChannel, message, [
+        port as unknown as MessagePortMain,
+      ]);
+    } catch (error) {
+      throw toIpcError(
+        error,
+        target.isDestroyed()
+          ? IpcErrorCode.TargetNotFound
+          : IpcErrorCode.SerializationError,
+        options,
+      );
+    }
+  }
+
   private registerRequestHandler(
     channel: string,
     ipcChannel: string,
@@ -1196,6 +1630,58 @@ class MainIpcServiceImpl extends BaseIpcService {
       );
     }
     return candidate as unknown as RoutedBroadcastPayload;
+  }
+
+  private parseRoutedConnectPayload(value: unknown): RoutedConnectPayload {
+    if (!value || typeof value !== 'object') {
+      throw new IpcError(
+        IpcErrorCode.ProtocolError,
+        'IPC connect-to payload must be an object',
+      );
+    }
+    const candidate = value as Record<string, unknown>;
+    if (candidate.version !== IPC_PROTOCOL_VERSION) {
+      throw new IpcError(
+        IpcErrorCode.ProtocolError,
+        'Unsupported IPC protocol version',
+      );
+    }
+    if (
+      typeof candidate.connectionId !== 'string' ||
+      candidate.connectionId.length === 0
+    ) {
+      throw new IpcError(
+        IpcErrorCode.ProtocolError,
+        'IPC connect-to connectionId must be a non-empty string',
+      );
+    }
+    this.assertChannelName(candidate.channel);
+    if (!isRouteTargetWire(candidate.target)) {
+      throw new IpcError(
+        IpcErrorCode.InvalidTarget,
+        'Invalid IPC route target',
+        { channel: candidate.channel },
+      );
+    }
+    if (!Array.isArray(candidate.args)) {
+      throw new IpcError(
+        IpcErrorCode.ProtocolError,
+        'IPC route args must be an array',
+        { channel: candidate.channel },
+      );
+    }
+    if (
+      typeof candidate.timeout !== 'number' ||
+      !Number.isFinite(candidate.timeout) ||
+      candidate.timeout < 0
+    ) {
+      throw new IpcError(
+        IpcErrorCode.ProtocolError,
+        'request timeout must be a finite number greater than or equal to 0',
+        { channel: candidate.channel },
+      );
+    }
+    return candidate as unknown as RoutedConnectPayload;
   }
 
   private runAsync(channel: string | undefined, fn: () => Promise<void>): void {

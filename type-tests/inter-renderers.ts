@@ -26,6 +26,16 @@ interface AppSchema {
       commonNotice: (value: string) => void;
       refreshAll: () => void;
     };
+    ports: {
+      commonStream: {
+        init: (channelId: string) => void;
+        server: {
+          events: {
+            chunk: (data: ArrayBuffer) => void;
+          };
+        };
+      };
+    };
   };
   renderers: {
     // Singleton role (no key)
@@ -47,6 +57,24 @@ interface AppSchema {
       };
       events: {
         editorNotice: (value: number) => void;
+      };
+      ports: {
+        canvasFrames: {
+          init: (fps: number) => void;
+          server: {
+            requests: {
+              getStats: () => { dropped: number };
+            };
+            events: {
+              frame: (buffer: ArrayBuffer) => void;
+            };
+          };
+          client: {
+            events: {
+              ack: (seq: number) => void;
+            };
+          };
+        };
       };
     };
     // Keyed multi-instance role (object key)
@@ -294,3 +322,67 @@ createMainService<ConflictingSchema>({
 
 // @ts-expect-error common renderer event cannot be redeclared on a specific role
 createPreloadService<ConflictingSchema, 'sub'>();
+
+// Multi-renderer port connect / onConnect typing
+const mainToEditorPort = main.to('editor', 'doc-1').connect('canvasFrames', 60);
+const mainToDirectCommonPort = main
+  .to({ webContentsId: 9 })
+  .connect('commonStream', 'ch-1');
+const mainToDirectSpecificPort = main
+  .to({ webContentsId: 9 })
+  .connect('canvasFrames', 60);
+void mainToEditorPort;
+void mainToDirectCommonPort;
+void mainToDirectSpecificPort;
+
+const peerEditorPort = editorService
+  .to('editor', 'doc-2')
+  .connect('canvasFrames', 120);
+const settingsToEditorPort = settingsService
+  .to('editor', 'doc-1')
+  .with({ timeout: 500 })
+  .connect('canvasFrames', 30);
+void peerEditorPort;
+void settingsToEditorPort;
+
+editorService.onConnect('canvasFrames', (ctx, _port, fps) => {
+  ctx.channel satisfies 'canvasFrames';
+  fps satisfies number;
+});
+editorService.onConnect('commonStream', (ctx, _port, channelId) => {
+  ctx.channel satisfies 'commonStream';
+  channelId satisfies string;
+});
+
+// @ts-expect-error settings cannot listen for editor-only port
+settingsService.onConnect('canvasFrames', () => {});
+
+// @ts-expect-error wrong init arg type for canvasFrames
+settingsService.to('editor', 'doc-1').connect('canvasFrames', '60fps');
+
+interface ConflictingPortSchema {
+  renderer: {
+    ports: {
+      sharedPort: {
+        init: (id: string) => void;
+      };
+    };
+  };
+  renderers: {
+    sub: {
+      ports: {
+        sharedPort: {
+          init: (id: number) => void;
+        };
+      };
+    };
+  };
+}
+
+// @ts-expect-error common renderer port cannot be redeclared on a specific role
+createMainService<ConflictingPortSchema>({
+  resolveTarget: { sub: () => 1 },
+});
+
+// @ts-expect-error common renderer port cannot be redeclared on a specific role
+createPreloadService<ConflictingPortSchema, 'sub'>();

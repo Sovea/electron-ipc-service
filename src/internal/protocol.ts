@@ -33,6 +33,10 @@ export function mainEventChannel(prefix: string, channel: string): string {
   return `${prefix}main:evt:${channel}`;
 }
 
+export function mainPortChannel(prefix: string, channel: string): string {
+  return `${prefix}main:port:${channel}`;
+}
+
 export function rendererRequestChannel(
   prefix: string,
   channel: string,
@@ -44,11 +48,17 @@ export function rendererEventChannel(prefix: string, channel: string): string {
   return `${prefix}renderer:evt:${channel}`;
 }
 
+export function rendererPortChannel(prefix: string, channel: string): string {
+  return `${prefix}renderer:port:${channel}`;
+}
+
 export type SystemChannelKind =
   | 'invoke-to'
   | 'send-to'
   | 'reply-to'
-  | 'broadcast';
+  | 'broadcast'
+  | 'connect-to'
+  | 'port-accept';
 
 export function systemChannel(prefix: string, kind: SystemChannelKind): string {
   return `${prefix}sys:${kind}`;
@@ -123,6 +133,34 @@ export interface RoutedReplyMessage {
   readonly version: typeof IPC_PROTOCOL_VERSION;
   readonly requestId: string;
   readonly response: IpcResponse;
+}
+
+export interface MainConnectPayload {
+  readonly version: typeof IPC_PROTOCOL_VERSION;
+  readonly connectionId: string;
+  readonly args: readonly unknown[];
+}
+
+export interface RoutedConnectPayload {
+  readonly version: typeof IPC_PROTOCOL_VERSION;
+  readonly connectionId: string;
+  readonly channel: string;
+  readonly target: RouteTargetWire;
+  readonly args: readonly unknown[];
+  readonly timeout: number;
+}
+
+export interface IncomingPortConnectPayload {
+  readonly version: typeof IPC_PROTOCOL_VERSION;
+  readonly connectionId: string;
+  readonly source: IpcSource;
+  readonly args: readonly unknown[];
+  readonly timeout: number;
+}
+
+export interface PortAcceptPayload {
+  readonly version: typeof IPC_PROTOCOL_VERSION;
+  readonly connectionId: string;
 }
 
 export function successResponse<T>(value: T): IpcResponse<T> {
@@ -304,5 +342,57 @@ export function isReplyMessage(value: unknown): value is RoutedReplyMessage {
     typeof value.requestId === 'string' &&
     'response' in value &&
     isIpcResponse(value.response)
+  );
+}
+
+export function isMainConnectPayload(
+  value: unknown,
+): value is MainConnectPayload {
+  return (
+    !!value &&
+    typeof value === 'object' &&
+    'version' in value &&
+    value.version === IPC_PROTOCOL_VERSION &&
+    'connectionId' in value &&
+    typeof value.connectionId === 'string' &&
+    value.connectionId.length > 0 &&
+    'args' in value &&
+    Array.isArray(value.args)
+  );
+}
+
+export function isIncomingPortConnectPayload(
+  value: unknown,
+): value is IncomingPortConnectPayload {
+  return (
+    !!value &&
+    typeof value === 'object' &&
+    'version' in value &&
+    value.version === IPC_PROTOCOL_VERSION &&
+    'connectionId' in value &&
+    typeof value.connectionId === 'string' &&
+    value.connectionId.length > 0 &&
+    'source' in value &&
+    isIpcSource(value.source) &&
+    'args' in value &&
+    Array.isArray(value.args) &&
+    'timeout' in value &&
+    typeof value.timeout === 'number' &&
+    Number.isFinite(value.timeout) &&
+    value.timeout >= 0
+  );
+}
+
+export function isPortAcceptPayload(
+  value: unknown,
+): value is PortAcceptPayload {
+  return (
+    !!value &&
+    typeof value === 'object' &&
+    'version' in value &&
+    value.version === IPC_PROTOCOL_VERSION &&
+    'connectionId' in value &&
+    typeof value.connectionId === 'string' &&
+    value.connectionId.length > 0
   );
 }

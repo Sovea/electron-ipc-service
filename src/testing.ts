@@ -1,3 +1,4 @@
+import { MessageChannel } from 'node:worker_threads';
 import type {
   IpcMainEvent,
   IpcMainInvokeEvent,
@@ -12,6 +13,7 @@ import type {
   MainServiceArgs,
   PreloadService,
   PreloadServiceOptions,
+  RawMessagePort,
   RendererRole,
   ValidateIpcSchema,
   WebContentsLike,
@@ -214,12 +216,30 @@ export function createTestEnv(): TestIpcEnv {
       once(event, listener) {
         wcEvents.once(event, listener);
       },
+      postMessage(channel, message, transfer) {
+        if (destroyed) {
+          throw new Error(`Object has been destroyed (webContents ${id})`);
+        }
+        const clonedMessage = clonePayload(message);
+        const ports = Array.isArray(transfer) ? [...transfer] : [];
+        const rendererEvent = {
+          ports,
+          senderId: 0,
+        } as unknown as IpcRendererEvent;
+        queueMicrotask(() => {
+          if (destroyed) return;
+          rendererEvents.emit(channel, rendererEvent, clonedMessage);
+        });
+      },
       send(channel, ...args) {
         if (destroyed) {
           throw new Error(`Object has been destroyed (webContents ${id})`);
         }
         const clonedArgs = clonePayload(args);
-        const rendererEvent = { senderId: 0 } as unknown as IpcRendererEvent;
+        const rendererEvent = {
+          ports: [],
+          senderId: 0,
+        } as unknown as IpcRendererEvent;
         queueMicrotask(() => {
           if (destroyed) return;
           rendererEvents.emit(channel, rendererEvent, ...clonedArgs);
@@ -346,7 +366,18 @@ export function createTestEnv(): TestIpcEnv {
       const options = (args[0] ?? {}) as Record<string, unknown>;
       return createMainServiceImpl<S>(
         ...([
-          { ...options, ipcMain, webContents: webContentsLookup },
+          {
+            createMessageChannel: () => {
+              const { port1, port2 } = new MessageChannel();
+              return {
+                port1: port1 as unknown as RawMessagePort,
+                port2: port2 as unknown as RawMessagePort,
+              };
+            },
+            ...options,
+            ipcMain,
+            webContents: webContentsLookup,
+          },
         ] as unknown as MainServiceArgs<S>),
       );
     },

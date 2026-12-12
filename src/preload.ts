@@ -45,11 +45,14 @@ export function createService<
 }
 
 export type {
+  ConnectHandler,
   IpcRendererLike,
   PreloadCallHandle,
   PreloadService,
   PreloadServiceOptions,
+  RendererConnectContext,
   RendererEventContext,
   RendererEventDelivery,
+  RendererMessagePort,
   RendererRequestContext,
 } from './internal/types.js';
