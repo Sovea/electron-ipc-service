@@ -4,7 +4,6 @@ import {
   mergeCallOptions,
   parseScopeCallArgs,
   parseTargetCallArgs,
-  withTimeout,
 } from './base.js';
 import {
   IpcError,
@@ -12,15 +11,18 @@ import {
   serializeIpcError,
   toIpcError,
 } from './errors.js';
+import type { Operation } from './lifecycle/operations.js';
 import { safeClosePort } from './port.js';
 import {
   errorResponse,
   IPC_PROTOCOL_VERSION,
+  isCallId,
   isEventMetadata,
   isIncomingPortConnectPayload,
   isPortAcceptPayload,
   isRequestMetadata,
   type MainConnectPayload,
+  mainCancelChannel,
   mainEventChannel,
   mainPortChannel,
   mainRequestChannel,
@@ -30,6 +32,7 @@ import {
   type RoutedReplyMessage,
   type RoutedSendPayload,
   type RouteTargetWire,
+  rendererCancelChannel,
   rendererEventChannel,
   rendererPortChannel,
   rendererRequestChannel,
@@ -75,6 +78,42 @@ export class PreloadIpcServiceImpl extends BaseIpcService {
   private readonly ownerMap: Map<string, symbol>;
   private readonly pendingPortAccepts = new Map<string, PendingPortAccept>();
   private portAcceptRegistered = false;
+  private releaseCancelListener?: Unsubscribe;
+
+  private async runIncoming<T>(
+    id: string,
+    timeout: number,
+    execute: (operation: Operation) => Promise<T>,
+  ): Promise<T> {
+    this.assertActive();
+    if (!this.releaseCancelListener) {
+      const channel = rendererCancelChannel(this.prefix);
+      const listener = (_event: IpcRendererEvent, payload: unknown) => {
+        if (isCallId(payload)) this.incoming.cancel(payload.requestId);
+      };
+      this.ipcRenderer.on(channel, listener);
+      this.releaseCancelListener = this.ownRegistration(() => {
+        this.releaseCancelListener = undefined;
+        this.ipcRenderer.off(channel, listener);
+      });
+    }
+    try {
+      return await this.incoming.run(id, timeout, execute);
+    } finally {
+      if (this.incoming.size === 0) this.releaseCancelListener?.();
+    }
+  }
+
+  private cancelCall(requestId: string) {
+    try {
+      this.ipcRenderer.send(mainCancelChannel(this.prefix), {
+        version: IPC_PROTOCOL_VERSION,
+        requestId,
+      });
+    } catch {
+      /* The document may already be gone. */
+    }
+  }
 
   constructor(
     options: PreloadServiceOptions = {},
@@ -159,7 +198,7 @@ export class PreloadIpcServiceImpl extends BaseIpcService {
       channel,
       ipcChannel,
       () => {
-        this.ipcRenderer.once(ipcChannel, wrapped);
+        this.ipcRenderer.on(ipcChannel, wrapped);
       },
       () => {
         this.ipcRenderer.off(ipcChannel, wrapped);
@@ -191,7 +230,7 @@ export class PreloadIpcServiceImpl extends BaseIpcService {
     const wrapped = this.wrapEventListener(channel, listener, () => {
       unsubscribe();
     });
-    this.ipcRenderer.once(ipcChannel, wrapped);
+    this.ipcRenderer.on(ipcChannel, wrapped);
     unsubscribe = this.ownRegistration(() => {
       this.ipcRenderer.off(ipcChannel, wrapped);
     });
@@ -239,7 +278,7 @@ export class PreloadIpcServiceImpl extends BaseIpcService {
       channel,
       ipcChannel,
       () => {
-        this.ipcRenderer.once(ipcChannel, wrapped);
+        this.ipcRenderer.on(ipcChannel, wrapped);
       },
       () => {
         this.ipcRenderer.off(ipcChannel, wrapped);
@@ -339,7 +378,7 @@ export class PreloadIpcServiceImpl extends BaseIpcService {
       }
 
       const pending = this.pendingPortAccepts.get(payload.connectionId);
-      if (!pending || pending.settled) {
+      if (!pending || pending.settled || pending.port) {
         safeClosePort(port);
         return;
       }
@@ -375,11 +414,12 @@ export class PreloadIpcServiceImpl extends BaseIpcService {
   ): Promise<RendererMessagePort> {
     return this.performConnect(
       channel,
-      (connectionId) => ({
+      (connectionId, timeout) => ({
         ipcChannel: mainPortChannel(this.prefix, channel),
         payload: {
           args,
           connectionId,
+          timeout,
           version: IPC_PROTOCOL_VERSION,
         } satisfies MainConnectPayload,
       }),
@@ -454,32 +494,41 @@ export class PreloadIpcServiceImpl extends BaseIpcService {
 
     try {
       const { ipcChannel, payload } = buildRequest(connectionId, timeout);
-      const invokePromise = this.ipcRenderer
-        .invoke(ipcChannel, payload)
-        .then((response) =>
-          unwrapResponse(response, { channel, requestId: connectionId }),
-        );
-      const operation = Promise.all([invokePromise, portPromise]).then(
-        ([, port]) => port,
+      const port = await this.waitForRequest(
+        connectionId,
+        async () => {
+          const invokePromise = this.ipcRenderer
+            .invoke(ipcChannel, payload)
+            .then((response) =>
+              unwrapResponse(response, { channel, requestId: connectionId }),
+            );
+          const [, delivered] = await Promise.all([invokePromise, portPromise]);
+          return delivered;
+        },
+        {
+          cancel: () => this.cancelCall(connectionId),
+          channel,
+          signal: callOptions?.signal,
+          targetWebContentsId,
+          timeout,
+        },
       );
-      const port = await this.waitForRequest(operation, {
-        channel,
-        signal: callOptions?.signal,
-        targetWebContentsId,
-        timeout,
-      });
       pending.settled = true;
       this.pendingPortAccepts.delete(connectionId);
       return port;
     } catch (error) {
-      pending.settled = true;
-      this.pendingPortAccepts.delete(connectionId);
-      safeClosePort(pending.port);
-      throw toIpcError(error, IpcErrorCode.ProtocolError, {
+      const failure = toIpcError(error, IpcErrorCode.ProtocolError, {
         channel,
         requestId: connectionId,
         targetWebContentsId,
       });
+      if (!pending.settled) {
+        pending.settled = true;
+        this.pendingPortAccepts.delete(connectionId);
+        safeClosePort(pending.port);
+        pending.rejectPort(failure);
+      }
+      throw failure;
     }
   }
 
@@ -498,11 +547,19 @@ export class PreloadIpcServiceImpl extends BaseIpcService {
         callOptions.signal.reason,
       );
     }
+    const requestId = this.generateId();
     try {
-      const operation = this.ipcRenderer
-        .invoke(mainRequestChannel(this.prefix, channel), ...args)
-        .then((response) => unwrapResponse(response, { channel }));
-      return await this.waitForRequest(operation, {
+      const operation = () =>
+        this.ipcRenderer
+          .invoke(mainRequestChannel(this.prefix, channel), {
+            requestId,
+            args,
+            timeout,
+            version: IPC_PROTOCOL_VERSION,
+          })
+          .then((response) => unwrapResponse(response, { channel }));
+      return await this.waitForRequest(requestId, operation, {
+        cancel: () => this.cancelCall(requestId),
         channel,
         signal: callOptions?.signal,
         timeout,
@@ -530,7 +587,9 @@ export class PreloadIpcServiceImpl extends BaseIpcService {
         callOptions.signal.reason,
       );
     }
+    const requestId = this.generateId();
     const payload: RoutedInvokePayload = {
+      requestId,
       args,
       channel,
       target,
@@ -538,10 +597,12 @@ export class PreloadIpcServiceImpl extends BaseIpcService {
       version: IPC_PROTOCOL_VERSION,
     };
     try {
-      const operation = this.ipcRenderer
-        .invoke(systemChannel(this.prefix, 'invoke-to'), payload)
-        .then((response) => unwrapResponse(response, { channel }));
-      return await this.waitForRequest(operation, {
+      const operation = () =>
+        this.ipcRenderer
+          .invoke(systemChannel(this.prefix, 'invoke-to'), payload)
+          .then((response) => unwrapResponse(response, { channel }));
+      return await this.waitForRequest(requestId, operation, {
+        cancel: () => this.cancelCall(requestId),
         channel,
         signal: callOptions?.signal,
         targetWebContentsId,
@@ -620,7 +681,6 @@ export class PreloadIpcServiceImpl extends BaseIpcService {
     onReceive?: () => void,
   ) {
     return (event: IpcRendererEvent, data: unknown, metadata: unknown) => {
-      onReceive?.();
       if (!isRequestMetadata(metadata) || !Array.isArray(data)) {
         this.reportError(
           new IpcError(
@@ -632,29 +692,30 @@ export class PreloadIpcServiceImpl extends BaseIpcService {
         return;
       }
 
-      const context: RendererRequestContext = {
-        channel,
-        event,
-        kind: 'request',
-        source: metadata.source,
-      };
-
-      void (async () => {
-        try {
-          const result = await withTimeout(
-            Promise.resolve().then(() => listener(context, ...data)),
-            metadata.timeout,
-            () => this.timeoutError(channel, metadata.requestId),
-          );
-          this.sendReply(metadata.requestId, channel, successResponse(result));
-        } catch (error) {
+      void this.runIncoming(
+        metadata.requestId,
+        metadata.timeout,
+        async (op) => {
+          onReceive?.();
+          const context: RendererRequestContext = {
+            channel,
+            event,
+            kind: 'request',
+            source: metadata.source,
+            signal: op.signal,
+          };
+          return op.wait(listener(context, ...data));
+        },
+      ).then(
+        (result) =>
+          this.sendReply(metadata.requestId, channel, successResponse(result)),
+        (error) =>
           this.sendReply(
             metadata.requestId,
             channel,
             errorResponse(serializeIpcError(error)),
-          );
-        }
-      })();
+          ),
+      );
     };
   }
 
@@ -664,7 +725,6 @@ export class PreloadIpcServiceImpl extends BaseIpcService {
     onReceive?: () => void,
   ) {
     return (event: IpcRendererEvent, data: unknown, metadata: unknown) => {
-      onReceive?.();
       if (!isEventMetadata(metadata) || !Array.isArray(data)) {
         this.reportError(
           new IpcError(
@@ -676,6 +736,7 @@ export class PreloadIpcServiceImpl extends BaseIpcService {
         return;
       }
 
+      onReceive?.();
       const context: RendererEventContext = {
         channel,
         delivery: metadata.delivery as RendererEventContext['delivery'],
@@ -704,7 +765,6 @@ export class PreloadIpcServiceImpl extends BaseIpcService {
     onReceive?: () => void,
   ) {
     return (event: IpcRendererEvent, payload: unknown) => {
-      onReceive?.();
       const port = event.ports?.[0];
       if (!isIncomingPortConnectPayload(payload)) {
         safeClosePort(port);
@@ -735,32 +795,33 @@ export class PreloadIpcServiceImpl extends BaseIpcService {
         return;
       }
 
-      const context: RendererConnectContext = {
-        channel,
-        event,
-        kind: 'connect',
-        source: payload.source,
-      };
-
-      void (async () => {
-        try {
-          await withTimeout(
-            Promise.resolve().then(() =>
-              listener(context, port, ...payload.args),
-            ),
-            payload.timeout,
-            () => this.timeoutError(channel, payload.connectionId),
-          );
-          this.sendReply(payload.connectionId, channel, successResponse(true));
-        } catch (error) {
+      void this.runIncoming(
+        payload.connectionId,
+        payload.timeout,
+        async (op) => {
+          onReceive?.();
+          const context: RendererConnectContext = {
+            channel,
+            event,
+            kind: 'connect',
+            source: payload.source,
+            signal: op.signal,
+          };
+          await op.wait(listener(context, port, ...payload.args));
+          op.signal.throwIfAborted();
+        },
+      ).then(
+        () =>
+          this.sendReply(payload.connectionId, channel, successResponse(true)),
+        (error) => {
           safeClosePort(port);
           this.sendReply(
             payload.connectionId,
             channel,
             errorResponse(serializeIpcError(error)),
           );
-        }
-      })();
+        },
+      );
     };
   }
 

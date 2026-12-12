@@ -85,6 +85,15 @@ function describeDelivery(delivery: RendererEventDelivery<E2ESchema>) {
 }
 
 let activeService: unknown;
+let activeController: AbortController | undefined;
+
+function recordAbort(channel: string, signal: AbortSignal) {
+  signal.addEventListener(
+    'abort',
+    () => events.push({ kind: 'abort', channel }),
+    { once: true },
+  );
+}
 
 if (rendererId === 'main') {
   const service = createService<E2ESchema, 'main'>(commonServiceOptions);
@@ -137,6 +146,7 @@ if (rendererId === 'sub') {
   });
   service.handle('waitRenderer', (context) => {
     recordHandle('waitRenderer', undefined, context.source);
+    recordAbort('waitRenderer', context.signal);
     return new Promise<string>(() => {});
   });
   service.handle('outOfOrder', async (context, index, delay) => {
@@ -210,6 +220,11 @@ if (rendererId === 'sub') {
     port.on('frame', (_evtCtx, buf) => {
       port.send('ack', buf.byteLength);
     });
+    port.handle('waitPort', ({ signal }) => {
+      recordHandle('waitPort', undefined, context.source);
+      recordAbort('waitPort', signal);
+      return new Promise<void>(() => {});
+    });
     port.handle('doubleBytes', (reqCtx, buf) => {
       const view = new Uint8Array(buf);
       const out = new Uint8Array(view.length);
@@ -228,6 +243,7 @@ if (rendererId === 'sub') {
   });
   service.onConnect('hangPort', (context) => {
     recordHandle('hangPort', undefined, context.source);
+    recordAbort('hangPort', context.signal);
     return new Promise<void>(() => {});
   });
 
@@ -456,16 +472,39 @@ const driver: E2EDriver = {
         }
         throw new Error('Expected duplicate renderer handler registration');
       }
-      case 'abort-in-flight': {
+      case 'abort-in-flight':
+        activeController?.abort();
+        return true as T;
+      case 'start-cancellable': {
         const controller = new AbortController();
-        const pending = captureError(() =>
-          runtimeService
-            .to('sub', workspaceId)
-            .with({ signal: controller.signal, timeout: 5_000 })
-            .invoke('waitRenderer'),
-        );
-        setTimeout(() => controller.abort('user-aborted'), 30);
-        return (await pending) as T;
+        activeController = controller;
+        const options = { signal: controller.signal, timeout: 0 };
+        const peer = runtimeService.to('sub', workspaceId);
+        try {
+          if (payload === 'waitPort') {
+            const port = wrapPort<
+              E2ESchema['renderers']['sub']['ports']['peerStream'],
+              'client'
+            >(await peer.connect('peerStream', 'abort-rpc'));
+            try {
+              // Leave the port open so a close cannot mask a lost cancel frame.
+              const result = await captureError(() =>
+                port.with(options).invoke('waitPort'),
+              );
+              await port.invoke('doubleBytes', new ArrayBuffer(1));
+              return result as T;
+            } finally {
+              port.close();
+            }
+          }
+          return (await captureError(() =>
+            payload === 'hangPort'
+              ? peer.with(options).connect('hangPort')
+              : peer.with(options).invoke('waitRenderer'),
+          )) as T;
+        } finally {
+          activeController = undefined;
+        }
       }
       case 'dispose-with-pending': {
         const eventChannel = `${wirePrefix}renderer:evt:commonMessage`;

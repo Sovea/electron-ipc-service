@@ -411,7 +411,7 @@ export type MainRequestContext<C extends string = string> = IpcContextBase<
   RendererIpcSource,
   IpcMainInvokeEvent,
   C
->;
+> & { readonly signal: AbortSignal };
 
 export type MainEventContext<C extends string = string> = IpcContextBase<
   'event',
@@ -425,14 +425,14 @@ export type MainConnectContext<C extends string = string> = IpcContextBase<
   RendererIpcSource,
   IpcMainInvokeEvent,
   C
->;
+> & { readonly signal: AbortSignal };
 
 export type RendererRequestContext<C extends string = string> = IpcContextBase<
   'request',
   IpcSource,
   IpcRendererEvent,
   C
->;
+> & { readonly signal: AbortSignal };
 
 export type RendererEventContext<
   C extends string = string,
@@ -446,7 +446,7 @@ export type RendererConnectContext<C extends string = string> = IpcContextBase<
   IpcSource,
   IpcRendererEvent,
   C
->;
+> & { readonly signal: AbortSignal };
 
 export type RequestHandler<
   FnMap extends Record<string, AnyFn>,
@@ -524,6 +524,7 @@ export interface PortCallOptions extends CallOptions {
 }
 
 export interface PortRequestContext<C extends string = string> {
+  readonly signal: AbortSignal;
   readonly kind: 'request';
   readonly channel: C;
   readonly ports: readonly RawMessagePort[];
@@ -777,6 +778,8 @@ export type AuthorizeAction =
   | 'broadcast';
 
 export interface AuthorizeContext {
+  /** Shared with the handler and aborted if this operation expires. */
+  readonly signal: AbortSignal;
   readonly action: AuthorizeAction;
   readonly channel: string;
   readonly source: RendererIpcSource;

@@ -494,7 +494,7 @@ describe('@sovea/electron-ipc-service MessagePort & wrapPort suite', () => {
     );
     assert.equal(closedCount.count - closedBeforeRendererReject, 2);
 
-    // Target navigation rejects pending connect and closes port1
+    // Target navigation cancels the handshake and closes both ends
     ipcB.onConnect('hang', () => new Promise(() => {}));
     const closedBeforeNav = closedCount.count;
     const pendingNav = main.to('b').with({ timeout: 5_000 }).connect('hang');
@@ -507,7 +507,7 @@ describe('@sovea/electron-ipc-service MessagePort & wrapPort suite', () => {
         err.code === IpcErrorCode.TargetNotFound &&
         /navigated/i.test(err.message),
     );
-    assert.equal(closedCount.count - closedBeforeNav, 1);
+    assert.equal(closedCount.count - closedBeforeNav, 2);
 
     // Service dispose rejects pending connect with IPC_SERVICE_DISPOSED
     const pendingDispose = ipcA

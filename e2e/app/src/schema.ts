@@ -83,6 +83,7 @@ export interface E2ESchema {
           init: (label: string) => void;
           server: {
             requests: {
+              waitPort: () => Promise<void>;
               doubleBytes: (buf: ArrayBuffer) => ArrayBuffer;
             };
             events: {
@@ -117,7 +118,7 @@ export interface E2ESchema {
 }
 
 export type DriverEvent = {
-  kind: 'handle' | 'receive' | 'wire';
+  kind: 'handle' | 'receive' | 'wire' | 'abort';
   channel: string;
   data?: unknown;
   sourceId?: number;

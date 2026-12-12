@@ -297,6 +297,32 @@ Timeout rules:
 
 Aborting `signal` rejects immediately with `IpcError` (`code: 'IPC_ABORTED'`).
 
+The timeout budget includes authorization. Main tracks each operation while
+`authorize` is pending and provides the same local `signal` to authorization
+and the handler. Request handlers, connect handlers, and wrapped port RPC
+handlers receive `ctx.signal`. Forward it to cancellable work.
+
+```typescript
+ipc.handle('load', async ({ signal }, key) => {
+  const value = await readDocument(key, { signal });
+  signal.throwIfAborted();
+  return value;
+});
+```
+
+Cancellation travels through Main to a routed target. Each hop owns its
+request ID. An abort, timeout, or disconnect releases pending work even
+when a handler ignores its signal. Cancellation is cooperative and cannot
+undo side effects. A connect signal covers the handshake only. Once the
+connection succeeds, its owner closes the port explicitly. Closing a wrapped
+port aborts its active incoming RPC handlers. Event delivery is one-way.
+
+Update Main, Preload and port peers together. The package and protocol numbers are
+unchanged. Direct calls now carry a request envelope, routed calls include
+an originating request ID, and wrapped ports understand a cancel frame.
+Applications using the service API keep the same call syntax. Custom wire
+adapters must forward the new metadata and cancellation messages.
+
 ## MessagePort channels & `Transferable` streams
 
 For high-frequency streams, zero-copy binary payloads (`ArrayBuffer`,
@@ -475,14 +501,14 @@ Web Workers, and Node.js `worker_threads.MessagePort`:
 All handlers and listeners receive `(ctx, ...args)` (and `onConnect` handlers
 receive `(ctx, port, ...initArgs)`):
 
-- `MainRequestContext<C>`: `{ kind: 'request', channel, source: { kind: 'renderer', webContentsId }, event }`
+- `MainRequestContext<C>`: `{ kind: 'request', channel, source: { kind: 'renderer', webContentsId }, event, signal }`
 - `MainEventContext<C>`: `{ kind: 'event', channel, source: { kind: 'renderer', webContentsId }, event }`
-- `MainConnectContext<C>`: `{ kind: 'connect', channel, source: { kind: 'renderer', webContentsId }, event }`
-- `RendererRequestContext<C>`: `{ kind: 'request', channel, source: { kind: 'main' } | { kind: 'renderer', webContentsId }, event }`
+- `MainConnectContext<C>`: `{ kind: 'connect', channel, source: { kind: 'renderer', webContentsId }, event, signal }`
+- `RendererRequestContext<C>`: `{ kind: 'request', channel, source: { kind: 'main' } | { kind: 'renderer', webContentsId }, event, signal }`
 - `RendererEventContext<C, S>`: `{ kind: 'event', channel, source, delivery, event }`
   - `delivery`: `{ kind: 'direct' }` or `{ kind: 'broadcast', scope }`
   - `scope`: `{ name: 'all' }`, `{ name: 'activeWindow' }`, or `{ name: 'workspace', value: string }`
-- `RendererConnectContext<C>`: `{ kind: 'connect', channel, source: { kind: 'main' } | { kind: 'renderer', webContentsId }, event }`
+- `RendererConnectContext<C>`: `{ kind: 'connect', channel, source: { kind: 'main' } | { kind: 'renderer', webContentsId }, event, signal }`
 
 ## Errors & lifecycle
 
@@ -516,6 +542,9 @@ Lifecycle guarantees:
 
 - Registration methods (`handle`, `handleOnce`, `on`, `once`, `onConnect`,
   `onConnectOnce`) return an idempotent `Unsubscribe` function.
+- A one-shot registration is claimed just before its handler runs. Invalid
+  and denied messages leave it available. Among concurrent calls the first
+  live, authorized claimant wins. A handler that throws still consumes it.
 - `dispose()` removes all handlers, listeners, and internal channels owned by
   that service and rejects all locally pending requests and connections with
   `IPC_SERVICE_DISPOSED`.
@@ -525,7 +554,8 @@ Lifecycle guarantees:
   (`did-start-navigation`).
 - Replies are accepted only from the expected target `webContentsId`.
 - If a schema has only `main` (no routing / broadcast configured), zero
-  internal system channels are registered on `ipcMain`.
+  internal routing system channels are registered on `ipcMain`. A namespaced
+  cancellation listener is active while renderer calls are in flight.
 
 ## Security
 

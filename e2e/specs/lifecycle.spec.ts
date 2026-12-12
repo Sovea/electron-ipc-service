@@ -93,22 +93,34 @@ test('reloading a target window rejects pending requests immediately', async ({
       ),
     )
     .toBe(true);
-  await control(main, 'reload-window', 'sub');
-  await expect(pending).resolves.toMatchObject({
-    code: 'IPC_REMOTE_ERROR',
-    remoteCode: 'IPC_TARGET_NOT_FOUND',
-  });
+  // Let navigation finish before teardown while checking rejection independently.
+  await Promise.all([
+    sub.waitForEvent('load'),
+    control(main, 'reload-window', 'sub'),
+    expect(pending).resolves.toMatchObject({
+      code: 'IPC_REMOTE_ERROR',
+      remoteCode: 'IPC_TARGET_NOT_FOUND',
+    }),
+  ]);
 });
 
-test('AbortSignal aborts an in-flight routed request with IPC_ABORTED', async ({
-  electronHarness,
-}) => {
-  const main = electronHarness.page('main');
-  const error = await localControl<{ code?: string }>(main, 'abort-in-flight');
-  expect(error).toMatchObject({
-    code: 'IPC_ABORTED',
+for (const channel of ['waitRenderer', 'hangPort', 'waitPort']) {
+  test(`AbortSignal reaches the remote ${channel} handler with timeouts disabled`, async ({
+    electronHarness,
+  }) => {
+    const main = electronHarness.page('main');
+    const sub = electronHarness.page('sub');
+    const pending = localControl(main, 'start-cancellable', channel);
+    const observed = async (kind: 'handle' | 'abort') =>
+      (await getEvents(sub)).some(
+        (event) => event.kind === kind && event.channel === channel,
+      );
+    await expect.poll(() => observed('handle')).toBe(true);
+    await localControl(main, 'abort-in-flight');
+    await expect(pending).resolves.toMatchObject({ code: 'IPC_ABORTED' });
+    await expect.poll(() => observed('abort')).toBe(true);
   });
-});
+}
 
 test('a reply from a different renderer cannot settle a request', async ({
   electronHarness,

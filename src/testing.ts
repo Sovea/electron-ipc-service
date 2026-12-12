@@ -249,7 +249,9 @@ export function createTestEnv(): TestIpcEnv {
 
     windows.set(id, webContents);
 
-    function createIpcRendererForFrame(frame: unknown): IpcRendererLike {
+    function createIpcRendererForFrame(frame: {
+      frameId: number;
+    }): IpcRendererLike {
       return {
         async invoke(channel, ...args) {
           if (destroyed) {
@@ -266,6 +268,8 @@ export function createTestEnv(): TestIpcEnv {
           const event = {
             sender: webContents,
             senderFrame: frame,
+            frameId: frame.frameId,
+            processId: id,
           } as unknown as IpcMainInvokeEvent;
           const result = await entry.fn(event, ...clonedArgs);
           return clonePayload(result);
@@ -290,6 +294,8 @@ export function createTestEnv(): TestIpcEnv {
           const event = {
             sender: webContents,
             senderFrame: frame,
+            frameId: frame.frameId,
+            processId: id,
           } as unknown as IpcMainEvent;
           queueMicrotask(() => {
             mainEvents.emit(channel, event, ...clonedArgs);

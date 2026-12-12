@@ -144,6 +144,7 @@ removeNotify();
 
 mainService.handle('ping', (context, message) => {
   context satisfies MainRequestContext;
+  context.signal satisfies AbortSignal;
   context.channel satisfies 'ping';
   const invokeEvent: IpcMainInvokeEvent = context.event;
   void invokeEvent;
@@ -219,6 +220,7 @@ void timedPing;
 
 preloadService.handle('hasUnsavedChanges', (context) => {
   context satisfies RendererRequestContext;
+  context.signal satisfies AbortSignal;
   context.channel satisfies 'hasUnsavedChanges';
   if (context.source.kind === 'renderer') {
     context.source.webContentsId satisfies number;
@@ -324,6 +326,7 @@ interface PortSchema {
 
 const portMain = createMainService<PortSchema>({
   authorize: (ctx) => {
+    ctx.signal satisfies AbortSignal;
     const _action:
       | 'request'
       | 'event'
@@ -339,6 +342,7 @@ const portMain = createMainService<PortSchema>({
 
 portMain.onConnect('llmStream', (ctx, rawPort, modelId) => {
   ctx satisfies MainConnectContext<'llmStream'>;
+  ctx.signal satisfies AbortSignal;
   rawPort satisfies MessagePortMain;
   modelId satisfies string;
   const serverPort = wrapPort<LlmStreamPort, 'server'>(rawPort);
@@ -346,6 +350,7 @@ portMain.onConnect('llmStream', (ctx, rawPort, modelId) => {
   serverPort.handle('generate', (reqCtx, prompt) => {
     prompt satisfies string;
     reqCtx.channel satisfies 'generate';
+    reqCtx.signal satisfies AbortSignal;
     reqCtx.transfer(new ArrayBuffer(8));
     return { totalTokens: prompt.length };
   });
@@ -413,6 +418,7 @@ void llmPortPromise.then((rawPort) => {
 
 portPreload.onConnect('telemetry', (ctx, rawPort, topic) => {
   ctx satisfies RendererConnectContext<'telemetry'>;
+  ctx.signal satisfies AbortSignal;
   rawPort satisfies RendererMessagePort;
   topic satisfies string;
 });

@@ -127,8 +127,12 @@ test('propagates onConnect errors from Main and Renderer and rejects pending con
     )
     .toBe(true);
 
-  await control(main, 'reload-window', 'sub');
-  await expect(pendingReload).resolves.toMatchObject({
-    code: 'IPC_TARGET_NOT_FOUND',
-  });
+  // Let navigation finish before teardown while checking rejection independently.
+  await Promise.all([
+    sub.waitForEvent('load'),
+    control(main, 'reload-window', 'sub'),
+    expect(pendingReload).resolves.toMatchObject({
+      code: 'IPC_TARGET_NOT_FOUND',
+    }),
+  ]);
 });

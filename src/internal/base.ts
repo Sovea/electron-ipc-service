@@ -5,6 +5,7 @@ import {
   IpcTimeoutError,
   toIpcError,
 } from './errors.js';
+import { Operations } from './lifecycle/operations.js';
 import {
   buildChannelPrefix,
   DEFAULT_NAMESPACE,
@@ -28,33 +29,6 @@ export function generateRequestId(): string {
   }
   fallbackCounter += 1;
   return `ipc_${Date.now().toString(36)}_${fallbackCounter.toString(36)}`;
-}
-
-export function withTimeout<T>(
-  promise: PromiseLike<T>,
-  timeout: number,
-  createError: () => Error,
-): Promise<T> {
-  if (timeout === 0) {
-    return Promise.resolve(promise);
-  }
-
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      reject(createError());
-    }, timeout);
-
-    Promise.resolve(promise).then(
-      (value) => {
-        clearTimeout(timer);
-        resolve(value);
-      },
-      (error) => {
-        clearTimeout(timer);
-        reject(error);
-      },
-    );
-  });
 }
 
 export function parseTargetCallArgs(args: readonly unknown[]): RouteTargetWire {
@@ -151,6 +125,7 @@ export class BaseIpcService {
   protected readonly onError?: (error: IpcError) => void | PromiseLike<void>;
   protected readonly pendingRequests = new Map<string, PendingRequest>();
   protected isDisposed = false;
+  protected readonly incoming = new Operations();
 
   private readonly ownedRegistrations = new Set<OwnedRegistration>();
 
@@ -216,12 +191,14 @@ export class BaseIpcService {
   }
 
   protected waitForRequest<T>(
-    promise: PromiseLike<T>,
+    requestId: string,
+    start: () => PromiseLike<T>,
     options: {
       readonly channel: string;
       readonly targetWebContentsId?: number;
       readonly timeout: number;
       readonly signal?: AbortSignal;
+      readonly cancel?: () => void;
     },
   ): Promise<T> {
     this.assertActive();
@@ -235,8 +212,6 @@ export class BaseIpcService {
         ),
       );
     }
-
-    const requestId = this.generateId();
 
     return new Promise<T>((resolve, reject) => {
       const timer = this.createTimeout(options.timeout, () => {
@@ -280,7 +255,15 @@ export class BaseIpcService {
         this.addPendingRequest(requestId, {
           channel: options.channel,
           cleanup,
-          reject,
+          reject: (error) => {
+            if (
+              error.code === IpcErrorCode.Aborted ||
+              error.code === IpcErrorCode.Timeout ||
+              error.code === IpcErrorCode.ServiceDisposed
+            )
+              options.cancel?.();
+            reject(error);
+          },
           resolve: (value) => {
             resolve(value as T);
           },
@@ -302,6 +285,21 @@ export class BaseIpcService {
         return;
       }
 
+      // Register before dispatch. An injected transport may abort or dispose synchronously.
+      let promise: PromiseLike<T>;
+      try {
+        promise = start();
+      } catch (error) {
+        this.rejectPendingRequest(
+          requestId,
+          toIpcError(error, IpcErrorCode.ProtocolError, {
+            requestId,
+            channel: options.channel,
+            targetWebContentsId: options.targetWebContentsId,
+          }),
+        );
+        return;
+      }
       Promise.resolve(promise).then(
         (value) => {
           this.resolvePendingRequest(requestId, value);
@@ -460,6 +458,7 @@ export class BaseIpcService {
       return;
     }
     this.isDisposed = true;
+    this.incoming.close(IpcErrorCode.ServiceDisposed);
     this.disposeOwnedRegistrations();
     this.dropAllPendingRequests();
   }

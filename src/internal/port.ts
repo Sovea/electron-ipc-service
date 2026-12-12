@@ -1,4 +1,4 @@
-import { generateRequestId, withTimeout } from './base.js';
+import { generateRequestId } from './base.js';
 import {
   IpcError,
   IpcErrorCode,
@@ -7,6 +7,7 @@ import {
   serializeIpcError,
   toIpcError,
 } from './errors.js';
+import { Operations } from './lifecycle/operations.js';
 import {
   errorResponse,
   type IpcResponse,
@@ -32,6 +33,11 @@ const PORT_ENVELOPE_MARKER = '__sovea_ipc_port__' as const;
 const PORT_PROTOCOL_VERSION = 1 as const;
 
 type PortFrame =
+  | {
+      readonly [PORT_ENVELOPE_MARKER]: typeof PORT_PROTOCOL_VERSION;
+      readonly kind: 'cancel';
+      readonly requestId: string;
+    }
   | {
       readonly [PORT_ENVELOPE_MARKER]: typeof PORT_PROTOCOL_VERSION;
       readonly kind: 'request';
@@ -138,6 +144,11 @@ function isPortFrame(value: unknown): value is PortFrame {
         Number.isFinite(candidate.timeout) &&
         candidate.timeout >= 0
       );
+    case 'cancel':
+      return (
+        typeof candidate.requestId === 'string' &&
+        candidate.requestId.length > 0
+      );
     case 'reply':
       return (
         typeof candidate.requestId === 'string' &&
@@ -182,6 +193,7 @@ class IpcPortImpl {
   private readonly onError?: (error: IpcError) => void | PromiseLike<void>;
   private readonly requestHandlers = new Map<string, RequestHandlerEntry>();
   private readonly eventListeners = new Map<string, EventListenerEntry[]>();
+  private readonly incoming = new Operations();
   private readonly pendingRequests = new Map<string, PendingPortRequest>();
   private readonly closeListeners = new Set<(event: PortCloseEvent) => void>();
   private readonly bufferedMessages: RuntimeMessageEvent[] = [];
@@ -455,7 +467,27 @@ class IpcPortImpl {
       this.pendingRequests.set(requestId, {
         channel,
         cleanup: cleanupSignal,
-        reject,
+        reject: (error) => {
+          reject(error);
+          if (
+            error.code === IpcErrorCode.Timeout ||
+            error.code === IpcErrorCode.Aborted
+          ) {
+            try {
+              this.postFrame(
+                {
+                  [PORT_ENVELOPE_MARKER]: PORT_PROTOCOL_VERSION,
+                  kind: 'cancel',
+                  requestId,
+                },
+                undefined,
+                { channel, requestId },
+              );
+            } catch {
+              /* Remote close can race cancellation. */
+            }
+          }
+        },
         resolve,
         timeout: timer,
       });
@@ -559,6 +591,9 @@ class IpcPortImpl {
     const transferredPorts = Array.isArray(event?.ports) ? event.ports : [];
 
     switch (data.kind) {
+      case 'cancel':
+        this.incoming.cancel(data.requestId);
+        return;
       case 'close':
         this.finalizeClose(
           data.reason === undefined
@@ -624,39 +659,34 @@ class IpcPortImpl {
           this.requestHandlers.delete(data.channel);
         }
         const replyTransfers: unknown[] = [];
-        const context: PortRequestContext = {
-          channel: data.channel,
-          kind: 'request',
-          ports: transferredPorts,
-          transfer(...items: readonly unknown[]) {
-            replyTransfers.push(...items);
-          },
-        };
-        void (async () => {
-          try {
-            const result = await withTimeout(
-              Promise.resolve().then(() => entry.fn(context, ...data.args)),
-              data.timeout,
-              () =>
-                new IpcTimeoutError('IPC request timed out', {
-                  channel: data.channel,
-                  requestId: data.requestId,
-                }),
-            );
-            this.sendReply(
-              data.requestId,
-              data.channel,
-              successResponse(result),
-              replyTransfers,
-            );
-          } catch (error) {
-            this.sendReply(
-              data.requestId,
-              data.channel,
-              errorResponse(serializeIpcError(error)),
-            );
-          }
-        })();
+        void this.incoming
+          .run(data.requestId, data.timeout, async (op) => {
+            const context: PortRequestContext = {
+              channel: data.channel,
+              kind: 'request',
+              ports: transferredPorts,
+              signal: op.signal,
+              transfer(...items: readonly unknown[]) {
+                replyTransfers.push(...items);
+              },
+            };
+            return op.wait(entry.fn(context, ...data.args));
+          })
+          .then(
+            (result) =>
+              this.sendReply(
+                data.requestId,
+                data.channel,
+                successResponse(result),
+                replyTransfers,
+              ),
+            (error) =>
+              this.sendReply(
+                data.requestId,
+                data.channel,
+                errorResponse(serializeIpcError(error)),
+              ),
+          );
       }
     }
   }
@@ -745,6 +775,7 @@ class IpcPortImpl {
       return;
     }
     this.isClosed = true;
+    this.incoming.close(IpcErrorCode.PortClosed);
     this.closeEvent = event;
     for (const buffered of this.bufferedMessages.splice(0)) {
       if (Array.isArray(buffered.ports)) {

@@ -89,6 +89,7 @@ export type ScopeWire =
     };
 
 export interface RoutedInvokePayload {
+  readonly requestId: string;
   readonly version: typeof IPC_PROTOCOL_VERSION;
   readonly channel: string;
   readonly target: RouteTargetWire;
@@ -136,6 +137,7 @@ export interface RoutedReplyMessage {
 }
 
 export interface MainConnectPayload {
+  readonly timeout?: number;
   readonly version: typeof IPC_PROTOCOL_VERSION;
   readonly connectionId: string;
   readonly args: readonly unknown[];
@@ -289,6 +291,7 @@ export function isRequestMetadata(
     value.kind === 'request' &&
     'requestId' in value &&
     typeof value.requestId === 'string' &&
+    value.requestId.length > 0 &&
     'timeout' in value &&
     typeof value.timeout === 'number' &&
     Number.isFinite(value.timeout) &&
@@ -395,4 +398,37 @@ export function isPortAcceptPayload(
     typeof value.connectionId === 'string' &&
     value.connectionId.length > 0
   );
+}
+
+export function isCallId(
+  payload: unknown,
+): payload is { version: typeof IPC_PROTOCOL_VERSION; requestId: string } {
+  return (
+    !!payload &&
+    typeof payload === 'object' &&
+    'version' in payload &&
+    payload.version === IPC_PROTOCOL_VERSION &&
+    'requestId' in payload &&
+    typeof payload.requestId === 'string' &&
+    payload.requestId.length > 0
+  );
+}
+
+export function mainCancelChannel(prefix: string) {
+  return `${prefix}main:cancel`;
+}
+export function rendererCancelChannel(prefix: string) {
+  return `${prefix}renderer:cancel`;
+}
+
+export function callTimeout(value: object): number {
+  if (!('timeout' in value)) return 0;
+  if (
+    typeof value.timeout !== 'number' ||
+    !Number.isFinite(value.timeout) ||
+    value.timeout < 0
+  ) {
+    throw new IpcError(IpcErrorCode.ProtocolError, 'Invalid IPC timeout');
+  }
+  return value.timeout;
 }
