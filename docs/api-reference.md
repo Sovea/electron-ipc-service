@@ -6,7 +6,7 @@
 | --- | --- |
 | `@sovea/electron-ipc-service` | Shared types, `wrapPort`, `IpcErrorCode`, `IpcError`, `IpcRemoteError`, `IpcTimeoutError`. No Electron runtime import |
 | `@sovea/electron-ipc-service/main` | `createService<Schema>(options)` for Main. Loads Electron on demand |
-| `@sovea/electron-ipc-service/preload` | `createService<Schema, Role>(options)` for Preload. Omit `Role` when the schema has no roles |
+| `@sovea/electron-ipc-service/preload` | `createService<Schema, Role>(options)` for Preload. Imports `electron` statically (sandbox-safe, no `node:module`). Omit `Role` when the schema has no roles |
 | `@sovea/electron-ipc-service/testing` | [`createTestEnv()`](./testing.md) for Node.js |
 
 Electron `>=28.0.0`, Node.js `^18.0.0 || >=20.0.0`, ESM and CommonJS.
@@ -110,13 +110,23 @@ in the calling Preload.
 ## Updating an existing app
 
 Wire channels use the prefix `@sovea/ipc:<namespace>:`. For example,
-`main:req:ping` and `main:evt:ping` identify separate channels under that
-prefix. The equivalent renderer channels use `renderer:req:` and `renderer:evt:`.
+`main:req:ping`, `main:evt:ping` and `main:port:frames` identify separate
+channels under that prefix. The equivalent renderer channels use
+`renderer:req:`, `renderer:evt:` and `renderer:port:`.
 
-Rebuild Main, Preload and port peers together. Package and protocol numbers
-are unchanged. Direct requests now use an envelope, routed calls carry an
-originating request ID and wrapped ports understand cancellation frames.
-Public call syntax is unchanged. Custom adapters must forward the complete
-envelopes and cancellation messages.
+Upgrading from `0.1.0` to `0.2.0` is a breaking change:
+
+- Replace the removed `./renderer` entry point and v0.1 classes
+  (`IpcMainService`, `IpcRendererService`, `create`, `createForInterRenderers`)
+  with `@sovea/electron-ipc-service/main` (`createService`),
+  `@sovea/electron-ipc-service/preload` (`createService`), and
+  `@sovea/electron-ipc-service` (shared errors, types and `wrapPort`).
+- Package outputs moved from ESM-only `esm/` to dual ESM/CJS `dist/` with
+  zero runtime dependencies.
+
+Rebuild Main, Preload and port peers together on the same package version so
+request envelopes, routed request IDs and cancellation frames match across
+processes. Custom adapters must forward the complete envelopes and
+cancellation messages.
 
 [Back to the README](../README.md)

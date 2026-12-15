@@ -1,7 +1,7 @@
 {
   "name": "@sovea/electron-ipc-service",
   "author": "Sovea",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Type-safe request, event, routing, and scoped broadcast IPC service for Electron.",
   "type": "module",
   "sideEffects": false,
@@ -68,7 +68,7 @@
     "format": "biome format --write",
     "pack:check": "node scripts/check-package.mjs",
     "prepack": "pnpm run build",
-    "test": "pnpm run build && node --test tests/*.test.mjs",
+    "test": "pnpm run build && node --import ./tests/setup-electron-env.mjs --test tests/*.test.mjs",
     "test:e2e": "node scripts/run-e2e.mjs",
     "test:e2e:current": "node scripts/run-e2e.mjs --electron current",
     "test:e2e:install-deps": "bash scripts/install-e2e-deps-linux.sh",

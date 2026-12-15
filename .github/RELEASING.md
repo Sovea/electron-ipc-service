@@ -34,9 +34,6 @@ Do not configure `NPM_TOKEN` or `NODE_AUTH_TOKEN` for this workflow.
 6. Approve the `npm` environment deployment. The workflow publishes under the
    npm `latest` dist-tag.
 
-For the first stable release, `package.json` already contains `0.1.0`, so its
-preparation pull request does not need another version change.
-
 ## Prerelease
 
 1. Choose a CI-green commit from `main` or a prerelease branch such as `next`.

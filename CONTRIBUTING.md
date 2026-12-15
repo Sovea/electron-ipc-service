@@ -21,6 +21,7 @@ Run the source, type, package, and formatting checks:
 
 ```sh
 pnpm exec tsc -p tsconfig.json --noEmit
+pnpm run test
 pnpm run test:types
 pnpm run test:e2e:types
 pnpm run test:e2e:runner
@@ -29,12 +30,12 @@ pnpm run check:ci
 ```
 
 `test:package` builds the package from a clean-compatible `prepack` path,
-checks the npm manifest, and validates both public entrypoints with publint and
+checks the npm manifest, and validates all public entrypoints with publint and
 Are The Types Wrong.
 
 ## Electron E2E
 
-The E2E runner builds a clean `esm/` output, packs the real npm tarball, and
+The E2E runner builds a clean `dist/` output, packs the real npm tarball, and
 installs it into an isolated Vite consumer before launching Electron:
 
 ```sh

@@ -139,6 +139,7 @@ jobs:
       - name: Verify source and package
         run: |
           pnpm exec tsc -p tsconfig.json --noEmit
+          pnpm run test
           pnpm run test:types
           pnpm run test:e2e:types
           pnpm run test:e2e:runner

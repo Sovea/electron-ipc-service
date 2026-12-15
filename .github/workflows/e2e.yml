@@ -42,6 +42,7 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
       - run: pnpm exec tsc -p tsconfig.json --noEmit
+      - run: pnpm run test
       - run: pnpm run test:types
       - run: pnpm run test:e2e:types
       - run: pnpm run test:e2e:runner
